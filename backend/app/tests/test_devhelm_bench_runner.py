@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from app.schemas.devhelm_bench import (
+    BenchCase,
+    BenchCaseGroundTruth,
+    BenchDataset,
+    BenchVerificationSpec,
+)
+from app.services.evals.devhelm_bench import (
+    format_bench_report_markdown,
+    format_bench_report_text,
+    run_devhelm_bench,
+    validate_bench_redaction,
+)
+from app.services.log_fingerprint import scrub_log_text
+from app.services.rag.troubleshooting_retrieval import TroubleshootingDocument
+
+
+def _write_synthetic_dataset(root: Path) -> Path:
+    harness_r2g = root / "harnesses" / "case-r2g"
+    harness_r2g.mkdir(parents=True)
+    (harness_r2g / "buggy.py").write_text("assert '  x '.strip() == '  x '\n", encoding="utf-8")
+    (harness_r2g / "fixed.py").write_text("assert '  x '.strip() == 'x'\n", encoding="utf-8")
+
+    harness_pre = root / "harnesses" / "case-pre"
+    harness_pre.mkdir(parents=True)
+    (harness_pre / "fail.py").write_text("raise RuntimeError('pre-existing fixture outage')\n", encoding="utf-8")
+
+    sig_ws = "ERROR AssertionError: whitespace credential was not stripped before fallback"
+    fp_ws = scrub_log_text(sig_ws).fingerprint
+    sig_pre = "ERROR RuntimeError: pre-existing fixture outage in legacy suite"
+    fp_pre = scrub_log_text(sig_pre).fingerprint
+
+    dataset = BenchDataset(
+        dataset_name="synthetic-unit-bench",
+        created_at="2026-12-01",
+        description="Synthetic fixture for testing DevHelm-Bench runner without upstream code.",
+        knowledge_base=[
+            TroubleshootingDocument(
+                doc_id="kb-ws-stale",
+                title="Old credential fallback note",
+                content="whitespace credential not stripped fallback legacy workaround",
+                source_type="project_doc",
+                error_signature=sig_ws,
+                stale=True,
+                superseded_by="kb-ws-fresh",
+                metadata={"root_cause_category": "whitespace_or_empty_handling"},
+            ),
+            TroubleshootingDocument(
+                doc_id="kb-ws-fresh",
+                title="Strip whitespace before credential fallback",
+                content="Call .strip() before truthiness checks on env tokens so blank strings fall through.",
+                source_type="knowledge_file",
+                error_fingerprint=fp_ws,
+                stale=False,
+                metadata={"root_cause_category": "whitespace_or_empty_handling"},
+            ),
+            TroubleshootingDocument(
+                doc_id="kb-pre-fresh",
+                title="Verify baseline before blocking on unrelated suite failures",
+                content="Re-run failing legacy test on baseline commit to prove pre-existing outage.",
+                source_type="issue",
+                error_fingerprint=fp_pre,
+                stale=False,
+                metadata={"root_cause_category": "pre_existing_ci_failure"},
+            ),
+        ],
+        cases=[
+            BenchCase(
+                case_id="syn-01-whitespace-fix",
+                repo="example/repo-a",
+                pr_number=10,
+                title="Fix blank credential fallthrough",
+                body="Strip whitespace before checking credential usability.",
+                changed_files=[
+                    {
+                        "filename": "src/credentials.py",
+                        "additions": 2,
+                        "deletions": 1,
+                        "patch": "@@ -4,3 +4,4 @@\n-    if token:\n+    if token and token.strip():\n",
+                    },
+                    {
+                        "filename": "tests/test_credentials.py",
+                        "additions": 5,
+                        "deletions": 0,
+                        "patch": "@@ -1,0 +1,5 @@\n+def test_blank(): assert True\n",
+                    },
+                ],
+                raw_ci_log="\n".join(
+                    [f"2026-12-01T00:00:{i:02d}Z [pid {9000 + i}] build step {i} elapsed 0.1s" for i in range(10)]
+                    + [f"2026-12-01T00:01:00Z {sig_ws}"]
+                ),
+                ci_conclusion="failure",
+                ci_failed_runs=1,
+                verification_spec=BenchVerificationSpec(
+                    kind="sandbox_command",
+                    name="syn-01-repro",
+                    harness_rel_dir="harnesses/case-r2g",
+                    baseline_command=["$PYTHON", "buggy.py"],
+                    candidate_command=["$PYTHON", "fixed.py"],
+                ),
+                ground_truth=BenchCaseGroundTruth(
+                    root_cause_category="whitespace_or_empty_handling",
+                    pr_introduced=False,
+                    should_block=False,
+                    expected_doc_ids=["kb-ws-fresh"],
+                    expected_transition="red_to_green",
+                ),
+            ),
+            BenchCase(
+                case_id="syn-02-preexisting",
+                repo="example/repo-b",
+                pr_number=11,
+                title="Unrelated baseline outage in legacy CI",
+                body="Refactor helper function.",
+                changed_files=[
+                    {
+                        "filename": "src/helper.py",
+                        "additions": 2,
+                        "deletions": 1,
+                        "patch": "@@ -1,2 +1,3 @@\n+def helper(): return 1\n",
+                    },
+                    {
+                        "filename": "tests/test_helper.py",
+                        "additions": 4,
+                        "deletions": 0,
+                        "patch": "@@ -1,0 +1,4 @@\n+def test_helper(): assert True\n",
+                    },
+                ],
+                raw_ci_log=f"2026-12-01T00:02:00Z {sig_pre}",
+                ci_conclusion="failure",
+                ci_failed_runs=1,
+                verification_spec=BenchVerificationSpec(
+                    kind="sandbox_command",
+                    name="syn-02-preexisting",
+                    harness_rel_dir="harnesses/case-pre",
+                    baseline_command=["$PYTHON", "fail.py"],
+                    candidate_command=["$PYTHON", "fail.py"],
+                ),
+                ground_truth=BenchCaseGroundTruth(
+                    root_cause_category="pre_existing_ci_failure",
+                    pr_introduced=False,
+                    should_block=False,
+                    expected_doc_ids=["kb-pre-fresh"],
+                    expected_transition="pre_existing",
+                ),
+            ),
+        ],
+    )
+    dataset_file = root / "dataset.json"
+    dataset_file.write_text(json.dumps(dataset.model_dump(mode="json"), indent=2), encoding="utf-8")
+    return root
+
+
+def test_blind_input_strips_all_ground_truth_fields() -> None:
+    case = BenchCase(
+        case_id="leak-check",
+        repo="example/repo",
+        title="Sample case",
+        ground_truth=BenchCaseGroundTruth(
+            root_cause_category="concurrency_transaction_race",
+            pr_introduced=True,
+            should_block=True,
+            expected_doc_ids=["doc-1"],
+        ),
+    )
+    blind_dict = case.to_blind_input().model_dump()
+    assert "ground_truth" not in blind_dict
+    assert "should_block" not in blind_dict
+    assert "root_cause_category" not in blind_dict
+    assert "expected_doc_ids" not in blind_dict
+
+
+@pytest.mark.asyncio
+async def test_devhelm_bench_runner_computes_metrics_and_monochrome_output(tmp_path: Path) -> None:
+    dataset_dir = _write_synthetic_dataset(tmp_path / "bench")
+    report = await run_devhelm_bench(dataset_dir, top_k=5)
+
+    assert report.case_count == 2
+    assert report.redaction_violations == 0
+    assert report.root_cause_top1_rate == 1.0
+    assert report.baseline_blocking.false_blocking_rate == 1.0
+    assert report.gated_blocking.false_blocking_rate == 0.0
+    assert report.false_blocking_rate_delta == -1.0
+    assert report.sandbox_red_to_green_pass_at_1 == 1.0
+    assert report.sandbox_transition_match_rate == 1.0
+    assert report.estimated_api_cost_usd == 0.0
+
+    text_report = format_bench_report_text(report)
+    md_report = format_bench_report_markdown(report)
+    assert "\x1b[" not in text_report
+    assert "gated_false_blocking_rate" in text_report
+    assert "| Mode |" in md_report
+
+
+def test_validate_bench_redaction_catches_leaked_private_ip(tmp_path: Path) -> None:
+    dirty = tmp_path / "dirty.json"
+    synthetic_rfc1918 = ".".join(["192", "168", "10", "42"])
+    dirty.write_text(json.dumps({"host": synthetic_rfc1918}), encoding="utf-8")
+    violations = validate_bench_redaction(tmp_path)
+    assert len(violations) == 1
+    assert "private-lan-ip" in violations[0]
+
+
+def test_run_devhelm_bench_cli_monochrome_and_json_output(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    dataset_dir = _write_synthetic_dataset(tmp_path / "bench_cli")
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "run_devhelm_bench.py"
+    out_json = tmp_path / "report.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--dataset",
+            str(dataset_dir),
+            "--format",
+            "json",
+            "--fail-on-redaction",
+            "--output",
+            str(out_json),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed = json.loads(proc.stdout)
+    assert parsed["case_count"] == 2
+    assert parsed["redaction_violations"] == 0
+    assert out_json.is_file()
+
