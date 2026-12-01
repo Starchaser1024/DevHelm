@@ -6,10 +6,12 @@ from pathlib import Path
 from typing import Any
 
 from app.schemas.analysis import PRAcceptanceSummary, PRReviewCitation
+from app.schemas.policy_evolution import ReviewGatePolicyConfig
 from app.schemas.verifier import VerificationReceipt
 from app.services.pr_acceptance import evaluate_acceptance_report
 
 _HUNK_HEADER_RE = re.compile(r"@@\s*-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s*@@")
+_HUNK_HEADER_COUNTS_RE = re.compile(r"^@@\s*-\d+(?:,(\d+))?\s+\+\d+(?:,(\d+))?\s*@@")
 _BACKTICK_TOKEN_RE = re.compile(r"`([A-Za-z0-9_./:-]{5,})`")
 _DOC_SUFFIXES = {".md", ".markdown", ".mdx", ".rst", ".txt", ".adoc"}
 _AUTH_GUARD_TOKENS = (
@@ -485,21 +487,97 @@ def evaluate_verification_receipts(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_patch_hunks(patch: str) -> list[dict[str, Any]]:
+    hunks: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw_line in (patch or "").splitlines():
+        header = _HUNK_HEADER_COUNTS_RE.match(raw_line)
+        if header:
+            current = {
+                "declared_old": int(header.group(1) or 1),
+                "declared_new": int(header.group(2) or 1),
+                "lines": [],
+            }
+            hunks.append(current)
+            continue
+        if current is None:
+            continue
+        if raw_line.startswith(("+++", "---")):
+            continue
+        current["lines"].append(raw_line)
+    return hunks
+
+
+def _iter_removed_lines_with_truncation(patch: str) -> list[tuple[str, bool]]:
+    hunks = _parse_patch_hunks(patch)
+    if not hunks:
+        return [
+            (line[1:].strip(), False)
+            for line in (patch or "").splitlines()
+            if line.startswith("-") and not line.startswith("---")
+        ]
+
+    output: list[tuple[str, bool]] = []
+    last_hunk_index = len(hunks) - 1
+    for hunk_idx, hunk in enumerate(hunks):
+        lines: list[str] = hunk["lines"]
+        actual_old = sum(1 for ln in lines if ln.startswith(("-", " ")) or ln == "")
+        actual_new = sum(1 for ln in lines if ln.startswith(("+", " ")) or ln == "")
+        is_truncated_final_hunk = hunk_idx == last_hunk_index and (
+            actual_old < int(hunk["declared_old"]) or actual_new < int(hunk["declared_new"])
+        )
+        for line_idx, raw_line in enumerate(lines):
+            if not raw_line.startswith("-"):
+                continue
+            has_following_replacement_or_context = any(
+                nxt.startswith(("+", " ")) for nxt in lines[line_idx + 1 :]
+            )
+            truncated_tail = is_truncated_final_hunk and not has_following_replacement_or_context
+            output.append((raw_line[1:].strip(), truncated_tail))
+    return output
+
+
+def detect_truncated_hunk_guard_removals(files: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Identify removed auth/contract tokens sitting in a truncated final hunk with unobserved '+' lines."""
+    hits: list[dict[str, str]] = []
+    for item in files:
+        filename = str(item.get("filename") or "")
+        if is_test_file(filename) or is_doc_file(filename):
+            continue
+        patch = str(item.get("patch") or "")
+        added_joined = "\n".join(
+            line[1:].strip()
+            for line in patch.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ).lower()
+        for removed_line, is_truncated_tail in _iter_removed_lines_with_truncation(patch):
+            if not is_truncated_tail:
+                continue
+            lowered = removed_line.lower()
+            matched_auth = next((token for token in _AUTH_GUARD_TOKENS if token in lowered), None)
+            if matched_auth and not any(token in added_joined for token in _AUTH_GUARD_TOKENS):
+                hits.append({"filename": filename, "rule": "auth_guard", "snippet": removed_line[:120]})
+                continue
+            lowered_path = filename.replace("\\", "/").lower()
+            if any(part in lowered_path for part in ("schemas/", "routes/", "api/", "controllers/", "dto")):
+                matched_contract = next((token for token in _CONTRACT_TOKENS if token in lowered), None)
+                if matched_contract and matched_contract not in added_joined:
+                    hits.append({"filename": filename, "rule": "contract_field", "snippet": removed_line[:120]})
+    return hits
+
+
 def detect_auth_bypass(
     files: list[dict[str, Any]],
     diff_citations_by_file: dict[str, dict[str, Any]],
     version_ref: str | None,
+    *,
+    suppress_truncated_hunk_removal: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
     for item in files:
         filename = str(item.get("filename") or "")
         if is_test_file(filename) or is_doc_file(filename):
             continue
         patch = str(item.get("patch") or "")
-        removed_lines = [
-            line[1:].strip()
-            for line in patch.splitlines()
-            if line.startswith("-") and not line.startswith("---")
-        ]
         added_lines = [
             line[1:].strip()
             for line in patch.splitlines()
@@ -510,7 +588,9 @@ def detect_auth_bypass(
             if any(token in line.lower() for token in _AUTH_BYPASS_ADD_TOKENS):
                 citation = diff_citations_by_file.get(filename) or build_diff_citation(item, version_ref=version_ref)
                 return filename, line[:120], citation
-        for line in removed_lines:
+        for line, is_truncated_tail in _iter_removed_lines_with_truncation(patch):
+            if suppress_truncated_hunk_removal and is_truncated_tail:
+                continue
             lowered = line.lower()
             matched_guard = next((token for token in _AUTH_GUARD_TOKENS if token in lowered), None)
             if matched_guard and not any(token in added_joined for token in _AUTH_GUARD_TOKENS):
@@ -523,6 +603,8 @@ def detect_contract_break(
     files: list[dict[str, Any]],
     diff_citations_by_file: dict[str, dict[str, Any]],
     version_ref: str | None,
+    *,
+    suppress_truncated_hunk_removal: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
     for item in files:
         filename = str(item.get("filename") or "")
@@ -532,17 +614,14 @@ def detect_contract_break(
         if not any(part in lowered_path for part in ("schemas/", "routes/", "api/", "controllers/", "dto")):
             continue
         patch = str(item.get("patch") or "")
-        removed_lines = [
-            line[1:].strip()
-            for line in patch.splitlines()
-            if line.startswith("-") and not line.startswith("---")
-        ]
         added_joined = "\n".join(
             line[1:].strip()
             for line in patch.splitlines()
             if line.startswith("+") and not line.startswith("+++")
         ).lower()
-        for line in removed_lines:
+        for line, is_truncated_tail in _iter_removed_lines_with_truncation(patch):
+            if suppress_truncated_hunk_removal and is_truncated_tail:
+                continue
             lowered_line = line.lower()
             matched = next((token for token in _CONTRACT_TOKENS if token in lowered_line), None)
             if matched and matched not in added_joined:
@@ -593,6 +672,7 @@ def detect_post_scan_evidence_gaps(
     diff_citations_by_file: dict[str, dict[str, Any]],
     primary_diff_citation: dict[str, Any] | None,
     version_ref: str | None,
+    min_missing_test_diff_lines: int = 250,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str | None]:
     gaps: list[dict[str, Any]] = []
     missing_tests_finding: dict[str, Any] | None = None
@@ -603,7 +683,7 @@ def detect_post_scan_evidence_gaps(
         and not is_docs_only
         and not test_files
         and not has_confirmed_positive_proof
-        and (risky_files or total_additions + total_deletions > 250)
+        and (risky_files or total_additions + total_deletions > min_missing_test_diff_lines)
     ):
         target_citations = [
             diff_citations_by_file[name]
@@ -706,7 +786,9 @@ def evaluate_diff_and_context_risks(
     primary_diff_citation: dict[str, Any] | None,
     version_ref: str | None,
     acceptance_eval: dict[str, Any] | None,
+    review_policy: ReviewGatePolicyConfig | None = None,
 ) -> dict[str, Any]:
+    effective_policy = review_policy or ReviewGatePolicyConfig()
     has_confirmed_expected_change = bool(acceptance_eval and acceptance_eval.get("has_confirmed_expected_change"))
     verifier_eval = evaluate_verification_receipts(context)
     has_confirmed_positive_proof = bool(
@@ -724,7 +806,8 @@ def evaluate_diff_and_context_risks(
     ci_summary = context.get("ci_summary") if isinstance(context.get("ci_summary"), dict) else None
     failed_ci = int((ci_summary or {}).get("failed_runs") or 0)
     ci_exonerated_by_verifier = bool(
-        verifier_eval["receipts"]
+        effective_policy.require_deterministic_receipt_for_ci_block
+        and verifier_eval["receipts"]
         and not verifier_eval["has_deterministic_block"]
         and (
             verifier_eval["has_pre_existing_failure"]
@@ -777,7 +860,12 @@ def evaluate_diff_and_context_risks(
     evidence_gaps.extend(verifier_eval["evidence_gaps"])
     context_citations.extend(verifier_eval["positive_proofs"])
 
-    auth_bypass = detect_auth_bypass(files, diff_citations_by_file, version_ref)
+    auth_bypass = detect_auth_bypass(
+        files,
+        diff_citations_by_file,
+        version_ref,
+        suppress_truncated_hunk_removal=effective_policy.suppress_truncated_hunk_removal_fp,
+    )
     if auth_bypass is not None:
         file_name, snippet_line, citation = auth_bypass
         message = f"文件 {file_name} 移除了权限/认证校验或引入了匿名绕过分支（{snippet_line}）。"
@@ -794,7 +882,12 @@ def evaluate_diff_and_context_risks(
             )
         )
 
-    contract_break = detect_contract_break(files, diff_citations_by_file, version_ref)
+    contract_break = detect_contract_break(
+        files,
+        diff_citations_by_file,
+        version_ref,
+        suppress_truncated_hunk_removal=effective_policy.suppress_truncated_hunk_removal_fp,
+    )
     if contract_break is not None:
         file_name, detail, citation = contract_break
         if has_confirmed_expected_change:
@@ -823,6 +916,36 @@ def evaluate_diff_and_context_risks(
                     citations=[citation],
                 )
             )
+
+    if effective_policy.suppress_truncated_hunk_removal_fp and auth_bypass is None and contract_break is None:
+        truncated_hits = detect_truncated_hunk_guard_removals(files)
+        for idx, hit in enumerate(truncated_hits[:2], start=1):
+            hit_file = hit["filename"]
+            hit_citation = diff_citations_by_file.get(hit_file) or primary_diff_citation
+            hit_citations = [hit_citation] if hit_citation else []
+            if has_confirmed_positive_proof:
+                review_findings.append(
+                    build_finding(
+                        "P3",
+                        "Diff 补丁在删除行处截断，已按验证收据降级静态告警",
+                        f"文件 {hit_file} 末尾 hunk 在删除行处被截断（{hit['snippet']}），后续替换行不可见；结合已通过验证收据降级为非阻塞提示。",
+                        "必要时在完整工作区复核对应完整函数体。",
+                        blocking=False,
+                        citations=hit_citations,
+                    )
+                )
+            elif effective_policy.downgrade_truncated_hunk_to_gap:
+                evidence_gaps.append(
+                    {
+                        "gap_id": f"gap-truncated-hunk-{idx}",
+                        "category": "truncated_diff_hunk",
+                        "title": f"Diff 补丁截断导致守卫替换行不可见：{hit_file}",
+                        "description": f"文件 {hit_file} 末尾 hunk 在删除行处截断（{hit['snippet']}），无法确认后续替换行是否保留原校验。",
+                        "required_evidence": "拉取完整 diff 或提交确定性验证收据后再确认放行。",
+                        "locator": hit_citation["locator"] if hit_citation else hit_file,
+                        "citations": hit_citations,
+                    }
+                )
 
     unmigrated_model = detect_unmigrated_schema_change(files, migration_files, diff_citations_by_file, version_ref)
     if unmigrated_model is not None:
@@ -961,6 +1084,7 @@ def evaluate_diff_and_context_risks(
         diff_citations_by_file=diff_citations_by_file,
         primary_diff_citation=primary_diff_citation,
         version_ref=version_ref,
+        min_missing_test_diff_lines=effective_policy.min_missing_test_diff_lines,
     )
     if missing_tests_blocker:
         blocking_issues.append(missing_tests_blocker)

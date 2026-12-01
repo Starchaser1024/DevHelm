@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import AnalysisResult, PullRequest
 from app.schemas.analysis import PRReviewOutput
+from app.schemas.policy_evolution import PolicyConfig
 from app.services.agents.pr_review_agent import PRReviewAgent
 from app.services.pr_feedback import PR_FEEDBACK_ANALYSIS_TYPE
 
@@ -591,9 +592,13 @@ async def run_pr_merge_readiness_eval(
     *,
     include_feedback: bool = True,
     agent: PRReviewAgent | None = None,
+    policy: PolicyConfig | None = None,
 ) -> dict[str, Any]:
     cases, dataset_meta = build_pr_readiness_dataset(db, repo_id, include_feedback=include_feedback)
-    reviewer = agent or PRReviewAgent(llm=_DeterministicNoopLLM())  # type: ignore[arg-type]
+    reviewer = agent or PRReviewAgent(
+        llm=_DeterministicNoopLLM(),  # type: ignore[arg-type]
+        review_policy=policy.review_gate if policy is not None else None,
+    )
 
     predicted_block_total = 0
     true_positive_blocks = 0

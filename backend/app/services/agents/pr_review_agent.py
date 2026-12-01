@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.schemas.analysis import PRAcceptanceSummary, PREvidenceGap, PRReviewCitation, PRReviewOutput
+from app.schemas.policy_evolution import ReviewGatePolicyConfig
 from app.services.agents.base import BaseAgent
 from app.services.agents.pr_review_heuristics import (
     build_diff_citation,
@@ -39,8 +40,21 @@ class PRReviewAgent(BaseAgent):
     description = "围绕 PR 合入就绪度聚合多源证据引用，按阻塞问题、一般建议与证据不足三类输出审查结论。"
     available_tools = ["get_pull_request_detail", "get_pull_request_files", "chunk_diff"]
 
-    def __init__(self, llm: LLMClient | None = None) -> None:
+    def __init__(
+        self,
+        llm: LLMClient | None = None,
+        review_policy: ReviewGatePolicyConfig | None = None,
+    ) -> None:
         self.llm = llm or LLMClient()
+        self.review_policy = review_policy
+
+    def _resolve_review_policy(self, context: dict[str, Any]) -> ReviewGatePolicyConfig:
+        raw = context.get("review_policy")
+        if isinstance(raw, ReviewGatePolicyConfig):
+            return raw
+        if isinstance(raw, dict):
+            return ReviewGatePolicyConfig.model_validate(raw)
+        return self.review_policy or ReviewGatePolicyConfig()
 
     async def run(self, input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         diff_chunks = chunk_pr_files(input_data.get("files", []))
@@ -102,6 +116,7 @@ class PRReviewAgent(BaseAgent):
             primary_diff_citation=primary_diff_citation,
             version_ref=version_ref,
             acceptance_eval=acceptance_eval,
+            review_policy=self._resolve_review_policy(context),
         )
         review_findings = evaluated["review_findings"]
         blocking_issues = evaluated["blocking_issues"]

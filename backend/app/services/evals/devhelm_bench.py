@@ -16,6 +16,7 @@ from app.schemas.devhelm_bench import (
     BenchMetricsReport,
     BenchVerificationSpec,
 )
+from app.schemas.policy_evolution import PolicyConfig
 from app.schemas.verifier import SandboxCommandSpec, VerificationReceipt
 from app.services.agents.ci_debug_agent import CIDebugAgent
 from app.services.agents.pr_review_agent import PRReviewAgent
@@ -262,14 +263,20 @@ async def run_devhelm_bench(
     dataset_path: Path,
     *,
     top_k: int = 5,
+    policy: PolicyConfig | None = None,
 ) -> BenchMetricsReport:
     dataset, dataset_root, dataset_sha256 = load_bench_dataset(dataset_path)
     redaction_issues = validate_bench_redaction(dataset_root)
+    effective_policy = policy or PolicyConfig()
+    effective_top_k = max(top_k, effective_policy.retrieval.top_k, 5)
 
     retriever = TroubleshootingRetriever(dataset.knowledge_base)
     sandbox_verifier = SandboxCommandVerifier()
     http_verifier = HTTPBehavioralVerifier()
-    pr_agent = PRReviewAgent(llm=_OfflineNoopLLM())  # type: ignore[arg-type]
+    pr_agent = PRReviewAgent(
+        llm=_OfflineNoopLLM(),  # type: ignore[arg-type]
+        review_policy=effective_policy.review_gate,
+    )
     ci_agent = CIDebugAgent(llm=_OfflineNoopLLM())  # type: ignore[arg-type]
 
     ablation_cases: list[RecallAblationCase] = []
@@ -324,9 +331,19 @@ async def run_devhelm_bench(
             raw_log=blind.raw_ci_log,
             title=blind.title,
             changed_files=[str(f.get("filename") or "") for f in blind.changed_files if f.get("filename")],
-            top_k=max(top_k, 5),
+            top_k=effective_top_k,
         )
-        retrieval = retriever.search(query, mode="hybrid_rerank", stale_policy="filter")
+        retrieval = retriever.search(
+            query,
+            mode=effective_policy.retrieval.mode,
+            stale_policy=effective_policy.retrieval.stale_policy,
+            rrf_k=effective_policy.retrieval.rrf_k,
+            rrf_weight_fingerprint=effective_policy.retrieval.rrf_weight_fingerprint,
+            rrf_weight_bm25=effective_policy.retrieval.rrf_weight_bm25,
+            rrf_weight_vector=effective_policy.retrieval.rrf_weight_vector,
+            stale_score_multiplier=effective_policy.retrieval.stale_score_multiplier,
+            fingerprint_match_bonus=effective_policy.retrieval.fingerprint_match_bonus,
+        )
         retrieved_dicts = [hit.model_dump() for hit in retrieval.hits]
 
         receipt = _run_case_verification(
