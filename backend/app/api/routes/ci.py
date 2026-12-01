@@ -15,9 +15,12 @@ from app.schemas.ci import CIAnalysisResponse, WorkflowRunResponse
 from app.services.agents.ci_debug_agent import CIDebugAgent
 from app.services.chat_memory import ContextAssembler
 from app.services.code_search import search_repository_code
+from app.services.pr_acceptance import get_latest_pr_acceptance_report
 from app.services.rag.indexing import sanitize_ci_log
 from app.services.rag.retrieval import search_similar_documents
+from app.services.rag.troubleshooting_retrieval import search_troubleshooting_db
 from app.services.sse_stream import append_stream_event, format_sse_event, iter_resumable_sse, parse_last_event_id
+from app.services.verifiers import HTTPBehavioralVerifier
 from app.services.worktree_manager import prepare_pr_worktree
 
 router = APIRouter()
@@ -310,6 +313,16 @@ def _augment_ci_context_with_snapshot(db: Session, run: WorkflowRun, query: str,
     pr_uuid = UUID(str(snapshot["pr_id"]))
     impact = _ci_code_graph_impact(db, pr_uuid, context.get("related_files_from_logs") or [])
     context["code_graph_impact"] = impact
+    latest_acceptance = get_latest_pr_acceptance_report(db, pr_uuid)
+    if latest_acceptance is not None and latest_acceptance.report:
+        try:
+            receipt = HTTPBehavioralVerifier().verify(latest_acceptance.report)
+            receipts = list(context.get("verification_receipts") or [])
+            receipts.append(receipt.model_dump(mode="json"))
+            context["verification_receipts"] = receipts
+            counts["verification_receipts"] = len(receipts)
+        except Exception:
+            pass
     counts["snapshot_code"] = len(snapshot_docs)
     counts["impacted_symbols"] = len(impact["symbols"])
     counts["impacted_relations"] = len(impact["relations"])
@@ -370,16 +383,30 @@ def _build_ci_analysis_context(db: Session, run: WorkflowRun, conversation_id: U
         )
     ]
     chat_evidence = _conversation_evidence(db, run, conversation_id, semantic_query)
+    troubleshooting = search_troubleshooting_db(
+        db,
+        run.repo_id,
+        run.logs_text or "",
+        title=run.name,
+        changed_files=related_files,
+        mode="hybrid_rerank",
+        top_k=5,
+        stale_policy="filter",
+        exclude_source_id=run.id,
+    )
+    retrieved_knowledge = [hit.model_dump(mode="json") for hit in troubleshooting.hits]
     context = {
         "repo_id": str(run.repo_id),
         "plan": _ci_plan(),
         "failed_jobs": failed_jobs,
         "failed_steps": failed_steps,
         "first_error": first_error,
+        "error_fingerprint": troubleshooting.query_fingerprint,
         "related_files_from_logs": related_files,
         "code_references": code_docs,
         "workflow_references": workflow_docs,
         "project_documents": project_docs,
+        "retrieved_knowledge": retrieved_knowledge,
         "recent_prs": recent_prs,
         "conversation_evidence": chat_evidence,
     }
@@ -389,6 +416,7 @@ def _build_ci_analysis_context(db: Session, run: WorkflowRun, conversation_id: U
         "code": len(code_docs),
         "workflow": len(workflow_docs),
         "documents": len(project_docs),
+        "troubleshooting_knowledge": len(retrieved_knowledge),
         "recent_prs": len(recent_prs),
         "conversation": len(chat_evidence),
         "related_files": len(related_files),

@@ -28,6 +28,7 @@ from app.services.permissions import require_permission
 from app.services.pr_acceptance import get_latest_pr_acceptance_report, ingest_pr_acceptance_report
 from app.services.pr_feedback import create_pr_comment_draft, list_pr_feedback, record_pr_feedback
 from app.services.rag.retrieval import search_similar_documents
+from app.services.verifiers import HTTPBehavioralVerifier
 from app.services.worktree_manager import cleanup_pr_snapshots, prepare_pr_worktree
 
 router = APIRouter()
@@ -221,6 +222,13 @@ def _build_pr_analysis_context(db: Session, pr: PullRequest, conversation_id: UU
         if any(token in name.lower() for token in ["auth", "security", "migration", "schema", "payment", "permission", "config", "ci", "workflow"])
     ]
     latest_acceptance = get_latest_pr_acceptance_report(db, pr.id)
+    verification_receipts: list[dict] = []
+    if latest_acceptance is not None and latest_acceptance.report:
+        try:
+            adapted = HTTPBehavioralVerifier().verify(latest_acceptance.report)
+            verification_receipts.append(adapted.model_dump(mode="json"))
+        except Exception:
+            pass
     context = {
         "repo_id": str(pr.repo_id),
         "plan": _pr_review_plan(),
@@ -250,6 +258,7 @@ def _build_pr_analysis_context(db: Session, pr: PullRequest, conversation_id: UU
             ],
         },
         "acceptance_report": latest_acceptance.model_dump(mode="json") if latest_acceptance else None,
+        "verification_receipts": verification_receipts,
         "team_members": team_members,
     }
     counts = {
@@ -261,6 +270,7 @@ def _build_pr_analysis_context(db: Session, pr: PullRequest, conversation_id: UU
         "conversation": len(chat_evidence),
         "failed_ci": len(failed_runs),
         "acceptance_checks": latest_acceptance.summary.total_checks if latest_acceptance else 0,
+        "verification_receipts": len(verification_receipts),
         "team_members": len(team_members),
     }
     return code_query, context, counts

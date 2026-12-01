@@ -2,9 +2,12 @@ import re
 from typing import Any
 
 from app.schemas.analysis import CIDebugOutput
+from app.schemas.verifier import VerificationReceipt
 from app.services.agents.base import BaseAgent
 from app.services.llm.client import LLMClient
 from app.services.llm.prompts import CI_DEBUG_PROMPT
+from app.services.log_fingerprint import scrub_log_text
+from app.services.rag.rerank import is_stale_document
 
 
 class CIDebugAgent(BaseAgent):
@@ -30,14 +33,18 @@ class CIDebugAgent(BaseAgent):
             llm_output = await self.llm.chat_json(CI_DEBUG_PROMPT, payload)
         if llm_output:
             try:
-                return CIDebugOutput.model_validate(self._merge_with_fallback(llm_output, fallback)).model_dump()
+                receipts = self._parse_receipts(context)
+                return CIDebugOutput.model_validate(
+                    self._merge_with_fallback(llm_output, fallback, receipts=receipts)
+                ).model_dump()
             except Exception:
                 pass
         return fallback
 
     def _fallback_debug(self, input_data: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        logs = (input_data.get("logs_text") or "").lower()
         raw_logs = str(input_data.get("logs_text") or "")
+        scrubbed = scrub_log_text(raw_logs)
+        logs = (scrubbed.canonical_signature + "\n" + raw_logs).lower()
         failed_jobs = [
             job
             for job in input_data.get("jobs", [])
@@ -50,33 +57,48 @@ class CIDebugAgent(BaseAgent):
             if isinstance(step, dict) and step.get("conclusion") == "failure" and step.get("name")
         ]
         failure_type = self._classify_failure(logs)
-        first_error = self._extract_first_error(raw_logs)
+        first_error = self._extract_first_error(raw_logs) or (
+            scrubbed.first_error_excerpt if scrubbed.canonical_signature != "<EMPTY_LOG>" else None
+        )
         related_files = self._extract_related_files(raw_logs, context)
         failed_job_names = [str(job.get("name")) for job in failed_jobs if job.get("name")]
         job_hint = f"失败 job：{', '.join(failed_job_names[:3])}。" if failed_job_names else ""
         step_hint = f"失败 step：{', '.join(failed_steps[:3])}。" if failed_steps else ""
         root_cause = self._infer_root_cause(failure_type, first_error, failed_job_names, failed_steps)
         fix_steps = self._fix_steps(failure_type, related_files)
-        is_merge_blocking = self._is_merge_blocking(input_data, failure_type)
-        blocking_reason = (
-            "当前 workflow run 结论为 failure，属于合并前需要恢复的质量门禁。"
-            if is_merge_blocking
-            else "当前 workflow run 没有失败结论，不阻塞合并。"
+        possible_causes = self._possible_causes(failure_type)
+
+        fresh_knowledge = [
+            item
+            for item in (context.get("retrieved_knowledge") or [])
+            if isinstance(item, dict) and not is_stale_document(item.get("metadata")) and not item.get("stale")
+        ]
+        if fresh_knowledge:
+            top_doc = fresh_knowledge[0]
+            top_title = str(top_doc.get("title") or "").strip()
+            if top_title:
+                possible_causes = [f"历史排障匹配：{top_title}", *possible_causes]
+
+        receipts = self._parse_receipts(context)
+        is_merge_blocking, blocking_reason = self._resolve_blocking_decision(
+            input_data=input_data,
+            failure_type=failure_type,
+            receipts=receipts,
         )
         plan = [
             "找出失败 job 和失败 step。",
-            "提取首个关键错误块。",
+            "清洗日志噪声并生成确定性错误指纹，提取首个关键错误块。",
             "判断失败类型：依赖、测试、构建、权限、环境变量或未知。",
-            "搜索相关代码、测试文件和 workflow 配置。",
-            "关联最近 PR 或变更模块。",
+            "检索历史同类排障知识（过滤已过期文档）并定位相关文件。",
+            "结合沙盒/行为验证收据判定是否属于本 PR 引入的确定性阻塞。",
             "输出根因、修复步骤和是否阻塞合并。",
         ]
         executed_steps = [
             f"已识别失败 job {len(failed_jobs)} 个：{', '.join(failed_job_names[:3]) or '未提供 job 明细'}。",
             f"已识别失败 step {len(failed_steps)} 个：{', '.join(failed_steps[:3]) or '未提供 step 明细'}。",
-            f"已提取首个关键错误块：{first_error or '日志中未找到明确 error 块'}。",
+            f"已提取首个关键错误块（fingerprint={scrubbed.fingerprint[:12]}）：{first_error or '日志中未找到明确 error 块'}。",
             f"已分类失败类型为 {failure_type}，关联文件 {len(related_files)} 个。",
-            f"已结合最近 PR 信号 {len(context.get('recent_prs') or [])} 条和代码/配置线索 {len(context.get('code_references') or [])} 条。",
+            f"已结合最近 PR 信号 {len(context.get('recent_prs') or [])} 条、有效排障知识 {len(fresh_knowledge)} 条和验证收据 {len(receipts)} 份。",
             "已生成根因、修复步骤和阻塞判断。",
         ]
         return CIDebugOutput(
@@ -86,16 +108,22 @@ class CIDebugAgent(BaseAgent):
             executed_steps=executed_steps,
             first_error=first_error,
             root_cause=root_cause,
-            possible_causes=self._possible_causes(failure_type),
+            possible_causes=possible_causes,
             fix_steps=fix_steps,
             debug_steps=["查看失败 job 的首个错误块", "本地复现对应命令", "检查最近 PR 修改的相关文件", "修复后重新运行失败 job 和完整 workflow"],
             related_files=related_files,
             is_merge_blocking=is_merge_blocking,
             blocking_reason=blocking_reason,
-            confidence=self._estimate_confidence(first_error, failed_jobs, related_files, context),
+            confidence=self._estimate_confidence(first_error, failed_jobs, related_files, context, receipts=receipts),
         ).model_dump()
 
-    def _merge_with_fallback(self, output: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    def _merge_with_fallback(
+        self,
+        output: dict[str, Any],
+        fallback: dict[str, Any],
+        *,
+        receipts: list[VerificationReceipt] | None = None,
+    ) -> dict[str, Any]:
         merged = {**fallback, **output}
         for key in ["plan", "executed_steps", "possible_causes", "fix_steps", "debug_steps", "related_files"]:
             if not merged.get(key):
@@ -107,16 +135,21 @@ class CIDebugAgent(BaseAgent):
             merged["failure_type"] = fallback["failure_type"]
         if not merged.get("first_error"):
             merged["first_error"] = fallback["first_error"]
+        # Deterministic verification receipts are authoritative for merge blocking;
+        # an LLM cannot override a confirmed P1 failure or flip an exonerated failure to blocking.
+        if receipts:
+            merged["is_merge_blocking"] = fallback["is_merge_blocking"]
+            merged["blocking_reason"] = fallback["blocking_reason"]
         return merged
 
     def _classify_failure(self, logs: str) -> str:
         ordered_rules = [
             ("permission", ["permission", "denied", "forbidden", "eacces", "权限"]),
             ("environment", ["missing env", "environment variable", "secret", "not set", "环境变量"]),
-            ("dependency", ["npm err", "pip install", "dependency", "module not found", "no matching distribution", "cannot find module", "依赖"]),
+            ("dependency", ["npm err", "pip install", "dependency", "module not found", "no matching distribution", "cannot find module", "modulenotfounderror", "importerror", "依赖"]),
             ("lint", ["eslint", "lint", "ruff", "flake8", "biome"]),
-            ("build", ["build failed", "compilation", "webpack", "vite", "next build", "tsc", "type error", "构建"]),
-            ("test", ["pytest", "assert", "test failed", "tests failed", "failed tests", "断言", "测试"]),
+            ("build", ["build failed", "compilation", "webpack", "vite", "next build", "tsc", "type error", "nvcc", "hipcc", "static_assert", "shift exponent", "undefined behavior", "构建"]),
+            ("test", ["pytest", "assert", "assertionerror", "attributeerror", "typeerror", "valueerror", "keyerror", "jsondecodeerror", "test failed", "tests failed", "failed tests", "断言", "测试"]),
         ]
         for failure_type, tokens in ordered_rules:
             if any(token in logs for token in tokens):
@@ -192,12 +225,73 @@ class CIDebugAgent(BaseAgent):
         }
         return mapping[failure_type]
 
+    def _parse_receipts(self, context: dict[str, Any]) -> list[VerificationReceipt]:
+        raw_items: list[Any] = []
+        if isinstance(context.get("verification_receipts"), list):
+            raw_items.extend(context["verification_receipts"])
+        if context.get("verification_receipt") is not None:
+            raw_items.append(context["verification_receipt"])
+        parsed: list[VerificationReceipt] = []
+        for item in raw_items:
+            try:
+                parsed.append(item if isinstance(item, VerificationReceipt) else VerificationReceipt.model_validate(item))
+            except Exception:
+                continue
+        return parsed
+
+    def _resolve_blocking_decision(
+        self,
+        *,
+        input_data: dict[str, Any],
+        failure_type: str,
+        receipts: list[VerificationReceipt],
+    ) -> tuple[bool, str]:
+        if receipts:
+            blocking_receipt = next((r for r in receipts if r.deterministic and r.should_block_p1), None)
+            if blocking_receipt is not None:
+                return (
+                    True,
+                    f"确定性验证收据（{blocking_receipt.check_name}, sha256={blocking_receipt.receipt_sha256[:12]}）"
+                    f"确认阻塞失败：{blocking_receipt.summary}",
+                )
+            if any(r.transition == "pre_existing" for r in receipts):
+                return (
+                    False,
+                    "沙盒验证复现基线既有失败（pre_existing），非当前 PR 引入，不作为合并阻塞项。",
+                )
+            if any(r.status == "unverifiable" for r in receipts):
+                return (
+                    False,
+                    "验证收据处于 unverifiable（超时或环境不可达），归入证据缺口而不误阻断合并。",
+                )
+            if all(r.status == "passed" and r.deterministic for r in receipts):
+                return (
+                    False,
+                    "关联确定性沙盒验证收据已全部通过，不阻塞合并。",
+                )
+
+        is_blocking = self._is_merge_blocking(input_data, failure_type)
+        reason = (
+            "当前 workflow run 结论为 failure，属于合并前需要恢复的质量门禁。"
+            if is_blocking
+            else "当前 workflow run 没有失败结论，不阻塞合并。"
+        )
+        return is_blocking, reason
+
     def _is_merge_blocking(self, input_data: dict[str, Any], failure_type: str) -> bool:
         conclusion = str(input_data.get("conclusion") or "").lower()
         status = str(input_data.get("status") or "").lower()
         return conclusion == "failure" or (status == "completed" and failure_type != "unknown")
 
-    def _estimate_confidence(self, first_error: str | None, failed_jobs: list[dict[str, Any]], related_files: list[str], context: dict[str, Any]) -> float:
+    def _estimate_confidence(
+        self,
+        first_error: str | None,
+        failed_jobs: list[dict[str, Any]],
+        related_files: list[str],
+        context: dict[str, Any],
+        *,
+        receipts: list[VerificationReceipt] | None = None,
+    ) -> float:
         score = 0.42
         if first_error:
             score += 0.16
@@ -209,4 +303,6 @@ class CIDebugAgent(BaseAgent):
             score += 0.05
         if context.get("code_references"):
             score += 0.05
-        return round(max(0.36, min(0.86, score)), 2)
+        if receipts and any(r.deterministic for r in receipts):
+            score += 0.06
+        return round(max(0.36, min(0.92, score)), 2)

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from app.schemas.analysis import PRAcceptanceSummary, PRReviewCitation
+from app.schemas.verifier import VerificationReceipt
 from app.services.pr_acceptance import evaluate_acceptance_report
 
 _HUNK_HEADER_RE = re.compile(r"@@\s*-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s*@@")
@@ -370,6 +371,120 @@ def evaluate_context_acceptance(context: dict[str, Any]) -> dict[str, Any] | Non
         }
 
 
+def evaluate_verification_receipts(context: dict[str, Any]) -> dict[str, Any]:
+    raw_items = context.get("verification_receipts")
+    if not raw_items or not isinstance(raw_items, list):
+        return {
+            "receipts": [],
+            "blocking_findings": [],
+            "evidence_gaps": [],
+            "positive_proofs": [],
+            "has_deterministic_block": False,
+            "has_deterministic_pass": False,
+            "has_pre_existing_failure": False,
+            "has_unverifiable_receipt": False,
+        }
+
+    receipts: list[VerificationReceipt] = []
+    blocking_findings: list[dict[str, Any]] = []
+    evidence_gaps: list[dict[str, Any]] = []
+    positive_proofs: list[dict[str, Any]] = []
+    has_deterministic_block = False
+    has_deterministic_pass = False
+    has_pre_existing_failure = False
+    has_unverifiable_receipt = False
+
+    for index, raw in enumerate(raw_items, start=1):
+        try:
+            receipt = raw if isinstance(raw, VerificationReceipt) else VerificationReceipt.model_validate(raw)
+        except Exception as exc:
+            invalid_citation = PRReviewCitation(
+                source_type="sandbox_verifier",
+                title=f"验证收据格式校验失败 #{index}",
+                locator=f"sandbox:invalid-{index}",
+                snippet=str(exc)[:240],
+                stale=False,
+            ).model_dump()
+            evidence_gaps.append(
+                {
+                    "gap_id": f"gap-invalid-receipt-{index}",
+                    "category": "invalid_verification_receipt",
+                    "title": f"确定性验证收据格式无效 #{index}",
+                    "description": f"无法解析验证收据：{exc}",
+                    "required_evidence": "重新运行受控沙盒验证器并提交完整 VerificationReceipt。",
+                    "locator": f"sandbox:invalid-{index}",
+                    "citations": [invalid_citation],
+                }
+            )
+            has_unverifiable_receipt = True
+            continue
+
+        receipts.append(receipt)
+        anchor_citations = [anchor.to_pr_citation_dict() for anchor in receipt.evidence_anchors]
+        if receipt.deterministic and receipt.should_block_p1:
+            has_deterministic_block = True
+            if receipt.blocking_findings:
+                blocking_findings.extend(receipt.blocking_findings)
+            else:
+                blocking_findings.append(
+                    build_finding(
+                        "P1",
+                        f"确定性验证失败：{receipt.check_name}",
+                        receipt.summary,
+                        f"修复 `{receipt.check_name}` 并重新通过验证（receipt sha256={receipt.receipt_sha256[:12]}）。",
+                        blocking=True,
+                        citations=anchor_citations,
+                        finding_id=f"verifier-{receipt.receipt_sha256[:8]}",
+                    )
+                )
+        elif receipt.status == "passed" and receipt.deterministic:
+            has_deterministic_pass = True
+            positive_proofs.extend(anchor_citations)
+        elif receipt.transition == "pre_existing":
+            has_pre_existing_failure = True
+            if receipt.evidence_gaps:
+                evidence_gaps.extend(receipt.evidence_gaps)
+            else:
+                evidence_gaps.append(
+                    {
+                        "gap_id": f"gap-preexisting-{receipt.receipt_sha256[:8]}",
+                        "category": "pre_existing_failure",
+                        "title": f"基线已存在同类失败：{receipt.check_name}",
+                        "description": receipt.summary,
+                        "required_evidence": "基线已复现相同失败，确认非本 PR 引入后即可豁免阻断。",
+                        "locator": anchor_citations[-1]["locator"] if anchor_citations else f"sandbox:{receipt.check_name}",
+                        "citations": anchor_citations,
+                    }
+                )
+        else:
+            has_unverifiable_receipt = True
+            if receipt.evidence_gaps:
+                evidence_gaps.extend(receipt.evidence_gaps)
+            else:
+                evidence_gaps.append(
+                    {
+                        "gap_id": f"gap-unverifiable-{receipt.receipt_sha256[:8]}",
+                        "category": "sandbox_unverifiable",
+                        "title": f"验证证据不足：{receipt.check_name}",
+                        "description": receipt.summary,
+                        "required_evidence": "补齐确定性验证环境后重跑收据，避免误阻断。",
+                        "locator": anchor_citations[-1]["locator"] if anchor_citations else f"sandbox:{receipt.check_name}",
+                        "citations": anchor_citations,
+                    }
+                )
+
+    return {
+        "receipts": receipts,
+        "blocking_findings": blocking_findings,
+        "evidence_gaps": evidence_gaps,
+        "positive_proofs": positive_proofs,
+        "has_deterministic_block": has_deterministic_block,
+        "has_deterministic_pass": has_deterministic_pass and not has_deterministic_block,
+        "has_pre_existing_failure": has_pre_existing_failure and not has_deterministic_block,
+        "has_unverifiable_receipt": has_unverifiable_receipt and not has_deterministic_block,
+    }
+
+
 def detect_auth_bypass(
     files: list[dict[str, Any]],
     diff_citations_by_file: dict[str, dict[str, Any]],
@@ -593,7 +708,11 @@ def evaluate_diff_and_context_risks(
     acceptance_eval: dict[str, Any] | None,
 ) -> dict[str, Any]:
     has_confirmed_expected_change = bool(acceptance_eval and acceptance_eval.get("has_confirmed_expected_change"))
-    has_confirmed_positive_proof = bool(acceptance_eval and acceptance_eval.get("has_confirmed_positive_proof"))
+    verifier_eval = evaluate_verification_receipts(context)
+    has_confirmed_positive_proof = bool(
+        (acceptance_eval and acceptance_eval.get("has_confirmed_positive_proof"))
+        or verifier_eval["has_deterministic_pass"]
+    )
     total_patch_chars = sum(len(str(item.get("patch") or "")) for item in files)
 
     risk_points: list[str] = []
@@ -604,20 +723,59 @@ def evaluate_diff_and_context_risks(
 
     ci_summary = context.get("ci_summary") if isinstance(context.get("ci_summary"), dict) else None
     failed_ci = int((ci_summary or {}).get("failed_runs") or 0)
+    ci_exonerated_by_verifier = bool(
+        verifier_eval["receipts"]
+        and not verifier_eval["has_deterministic_block"]
+        and (
+            verifier_eval["has_pre_existing_failure"]
+            or verifier_eval["has_unverifiable_receipt"]
+            or verifier_eval["has_deterministic_pass"]
+        )
+    )
     if failed_ci:
         ci_citations = build_ci_citations(ci_summary or {}, failed_ci)
-        message = f"关联仓库仍有 {failed_ci} 个失败 CI，需要先确认是否由当前 PR 引入或阻塞合并。"
-        blocking_issues.append(message)
-        review_findings.append(
-            build_finding(
-                "P1",
-                "失败 CI 阻塞合并",
-                message,
-                "先修复或解释失败 CI，再重新评估合入。",
-                blocking=True,
-                citations=ci_citations,
+        if ci_exonerated_by_verifier:
+            if verifier_eval["has_pre_existing_failure"]:
+                gap_category = "pre_existing_ci_failure"
+            elif verifier_eval["has_unverifiable_receipt"]:
+                gap_category = "unverifiable_ci_failure"
+            else:
+                gap_category = "ci_pending_after_local_pass"
+            evidence_gaps.append(
+                {
+                    "gap_id": f"gap-ci-nonblocking-{failed_ci}",
+                    "category": gap_category,
+                    "title": f"关联 CI 存在 {failed_ci} 次失败但未检出本 PR 确定性回归",
+                    "description": (
+                        "确定性验证收据表明该失败属于基线既有问题、沙盒不可验证或本 PR 定向沙盒已通过，"
+                        "按证据门禁降级为 evidence_gap 而不升格为 P1 阻塞。"
+                    ),
+                    "required_evidence": "确认基线 CI 恢复或复核关联沙盒收据哈希。",
+                    "locator": ci_citations[0]["locator"] if ci_citations else f"ci:failed-runs-{failed_ci}",
+                    "citations": ci_citations,
+                }
             )
-        )
+            context_citations.extend(ci_citations)
+        else:
+            message = f"关联仓库仍有 {failed_ci} 个失败 CI，需要先确认是否由当前 PR 引入或阻塞合并。"
+            blocking_issues.append(message)
+            review_findings.append(
+                build_finding(
+                    "P1",
+                    "失败 CI 阻塞合并",
+                    message,
+                    "先修复或解释失败 CI，再重新评估合入。",
+                    blocking=True,
+                    citations=ci_citations,
+                )
+            )
+
+    for item in verifier_eval["blocking_findings"]:
+        blocking_issues.append(f"{item['title']}：{item['required_action']}")
+        risk_points.append(item["title"])
+        review_findings.append(item)
+    evidence_gaps.extend(verifier_eval["evidence_gaps"])
+    context_citations.extend(verifier_eval["positive_proofs"])
 
     auth_bypass = detect_auth_bypass(files, diff_citations_by_file, version_ref)
     if auth_bypass is not None:
@@ -695,11 +853,24 @@ def evaluate_diff_and_context_risks(
         )
 
     if acceptance_eval:
+        existing_finding_ids = {str(f.get("finding_id") or "") for f in review_findings if f.get("finding_id")}
+        existing_gap_ids = {str(g.get("gap_id") or "") for g in evidence_gaps if g.get("gap_id")}
         for item in acceptance_eval["blocking_findings"]:
+            fid = str(item.get("finding_id") or "")
+            if fid and fid in existing_finding_ids:
+                continue
+            if fid:
+                existing_finding_ids.add(fid)
             blocking_issues.append(f"{item['title']}：{item['required_action']}")
             risk_points.append(item["title"])
             review_findings.append(item)
-        evidence_gaps.extend(acceptance_eval["evidence_gaps"])
+        for gap in acceptance_eval["evidence_gaps"]:
+            gid = str(gap.get("gap_id") or "")
+            if gid and gid in existing_gap_ids:
+                continue
+            if gid:
+                existing_gap_ids.add(gid)
+            evidence_gaps.append(gap)
         context_citations.extend(acceptance_eval["positive_proofs"])
 
     doc_citations, stale_doc_gaps = build_doc_citations_and_gaps(
@@ -821,7 +992,7 @@ def evaluate_diff_and_context_risks(
         "context_citations": context_citations,
         "doc_citations_count": len(doc_citations),
         "stale_doc_gaps_count": len(stale_doc_gaps),
-        "failed_ci": failed_ci,
+        "failed_ci": 0 if ci_exonerated_by_verifier else failed_ci,
         "has_auth_bypass": auth_bypass is not None,
     }
 
@@ -831,7 +1002,7 @@ def normalize_citations(
     fallback_citations: list[dict[str, Any]],
     hint_text: str = "",
 ) -> list[dict[str, Any]]:
-    valid_types = {"diff", "ci", "issue", "doc", "acceptance_report"}
+    valid_types = {"diff", "ci", "issue", "doc", "acceptance_report", "sandbox_verifier"}
     normalized: list[dict[str, Any]] = []
     if isinstance(items, list):
         for raw in items:

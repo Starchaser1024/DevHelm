@@ -1,9 +1,24 @@
 import math
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from app.core.config import settings
+
+StalePolicy = Literal["keep", "downweight", "filter"]
+STALE_SCORE_MULTIPLIER = 0.35
+FINGERPRINT_MATCH_BONUS = 0.24
+
+
+def is_stale_document(metadata: dict[str, Any] | None) -> bool:
+    meta = metadata or {}
+    return bool(
+        meta.get("stale") is True
+        or meta.get("outdated") is True
+        or meta.get("deprecated") is True
+        or str(meta.get("freshness") or "").strip().lower() == "stale"
+        or bool(meta.get("superseded_by"))
+    )
 
 
 def _tokens(text: str) -> list[str]:
@@ -53,13 +68,22 @@ def _freshness_bonus(metadata: dict[str, Any]) -> float:
     return 0.0
 
 
-def _heuristic_score(query: str, candidate: dict[str, Any]) -> tuple[float, str]:
+def _heuristic_score(
+    query: str,
+    candidate: dict[str, Any],
+    *,
+    stale_policy: StalePolicy = "downweight",
+) -> tuple[float, str, bool]:
     terms = _tokens(query)
+    metadata = candidate.get("metadata") or {}
+    stale = is_stale_document(metadata)
     if not terms:
-        return _normalise(float(candidate.get("score") or 0.0)), "base score only"
+        base_only = _normalise(float(candidate.get("score") or 0.0))
+        if stale and stale_policy == "downweight":
+            return _normalise(base_only * STALE_SCORE_MULTIPLIER), "base score only, stale doc downweighted", True
+        return base_only, "base score only", False
     text = _candidate_text(candidate)
     title = str(candidate.get("title") or "").lower()
-    metadata = candidate.get("metadata") or {}
     path = str(metadata.get("path") or "").lower()
     matched = [term for term in terms if term in text]
     coverage = len(set(matched)) / max(len(set(terms)), 1)
@@ -72,7 +96,9 @@ def _heuristic_score(query: str, candidate: dict[str, Any]) -> tuple[float, str]
     vector = _normalise(float(candidate.get("vector_score") or 0.0))
     sources = set((candidate.get("retrieval") or {}).get("sources") or [])
     dual_recall_bonus = 0.05 if {"vector", "keyword"}.issubset(sources) else 0.0
-    freshness_bonus = _freshness_bonus(metadata)
+    fingerprint_match = bool(candidate.get("fingerprint_match") or "fingerprint" in sources)
+    fingerprint_bonus = FINGERPRINT_MATCH_BONUS if fingerprint_match else 0.0
+    freshness_bonus = 0.0 if stale else _freshness_bonus(metadata)
     source_type = str(candidate.get("source_type") or "").lower()
     source_type_bonus = 0.03 if source_type and any(term in source_type for term in terms) else 0.0
     score = (
@@ -85,10 +111,17 @@ def _heuristic_score(query: str, candidate: dict[str, Any]) -> tuple[float, str]
         + phrase_bonus
         + source_bonus
         + dual_recall_bonus
+        + fingerprint_bonus
         + freshness_bonus
         + source_type_bonus
     )
+    stale_penalized = False
+    if stale and stale_policy == "downweight":
+        score *= STALE_SCORE_MULTIPLIER
+        stale_penalized = True
     reasons = []
+    if fingerprint_match:
+        reasons.append("exact fingerprint match")
     if coverage:
         reasons.append(f"matched {len(set(matched))}/{len(set(terms))} query terms")
     if title_hits:
@@ -105,31 +138,57 @@ def _heuristic_score(query: str, candidate: dict[str, Any]) -> tuple[float, str]
         reasons.append("fresh evidence")
     if source_type_bonus:
         reasons.append("source type match")
-    return _normalise(score), ", ".join(reasons) or "弱关键词匹配"
+    if stale_penalized:
+        reasons.append("stale doc downweighted")
+    return _normalise(score), ", ".join(reasons) or "弱关键词匹配", stale_penalized
 
 
-def rerank_documents(query: str, candidates: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+def rerank_documents(
+    query: str,
+    candidates: list[dict[str, Any]],
+    limit: int,
+    *,
+    stale_policy: StalePolicy = "downweight",
+) -> list[dict[str, Any]]:
     if not candidates:
         return []
-    top_n = min(max(settings.rag_rerank_top_n, limit), len(candidates))
-    head = candidates[:top_n]
-    tail = candidates[top_n:]
+    working = candidates
+    if stale_policy == "filter":
+        working = [item for item in candidates if not is_stale_document(item.get("metadata"))]
+        if not working:
+            return []
+    top_n = min(max(settings.rag_rerank_top_n, limit), len(working))
+    head = working[:top_n]
+    tail = working[top_n:]
     ranked: list[dict[str, Any]] = []
     for candidate in head:
-        heuristic_score, heuristic_reason = _heuristic_score(query, candidate)
+        heuristic_score, heuristic_reason, stale_penalized = _heuristic_score(
+            query,
+            candidate,
+            stale_policy=stale_policy,
+        )
         ranked.append(
             {
                 **candidate,
                 "score": round(heuristic_score, 4),
                 "rerank_score": round(heuristic_score, 4),
                 "rank_reason": heuristic_reason,
+                "stale_penalized": stale_penalized,
                 "retrieval": {
                     **(candidate.get("retrieval") or {}),
                     "rerank_mode": "heuristic",
                     "rerank_score": round(heuristic_score, 4),
                     "rank_reason": heuristic_reason,
+                    "stale_policy": stale_policy,
+                    "stale_penalized": stale_penalized,
                 },
             }
         )
-    ranked.sort(key=lambda item: (float(item.get("rerank_score") or item.get("score") or 0.0), float(item.get("combined_score") or 0.0)), reverse=True)
+    ranked.sort(
+        key=lambda item: (
+            float(item.get("rerank_score") or item.get("score") or 0.0),
+            float(item.get("combined_score") or 0.0),
+        ),
+        reverse=True,
+    )
     return [*ranked, *tail][:limit]
