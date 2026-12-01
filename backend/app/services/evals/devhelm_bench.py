@@ -41,7 +41,11 @@ _SAFE_EMAIL_DOMAINS: frozenset[str] = frozenset(
         "users.noreply.github.com",
     }
 )
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])"
+    r"([A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?)"
+    r"@([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,10})\b"
+)
 
 _LOCAL_PATH_PATTERN = re.compile(
     r"(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+|"
@@ -129,7 +133,7 @@ def validate_bench_redaction(dataset_dir: Path) -> list[str]:
                 if match:
                     violations.append(f"{rel}:{line_no}: [{rule_id}] matched {match.group(0)!r}")
             for email_match in _EMAIL_RE.finditer(line):
-                domain = email_match.group(1).lower()
+                domain = email_match.group(2).lower()
                 if domain not in _SAFE_EMAIL_DOMAINS and not any(
                     domain.endswith(f".{safe}") for safe in _SAFE_EMAIL_DOMAINS
                 ):

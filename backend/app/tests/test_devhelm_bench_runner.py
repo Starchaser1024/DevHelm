@@ -250,6 +250,7 @@ def test_validate_bench_redaction_catches_private_ip_personal_email_and_allows_e
                 "host": synthetic_rfc1918,
                 "personal": "alice@university.edu.cn",
                 "safe": "contributor@example.com",
+                "patch": "@@ -1,2 +1,2 @@\n-@pytest.mark.parametrize('x', [1])\n+@pytest.mark.parametrize('x', [2])\n",
             }
         ),
         encoding="utf-8",
@@ -258,6 +259,7 @@ def test_validate_bench_redaction_catches_private_ip_personal_email_and_allows_e
     assert any("private-lan-ip" in item for item in violations)
     assert any("personal-email" in item and "alice@university.edu.cn" in item for item in violations)
     assert not any("contributor@example.com" in item for item in violations)
+    assert not any("pytest.mark.parametrize" in item for item in violations)
 
 
 def test_run_devhelm_bench_cli_monochrome_and_json_output(tmp_path: Path) -> None:
