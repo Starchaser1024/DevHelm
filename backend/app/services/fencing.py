@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import ActionDraft, AnalysisResult, BackgroundJob, JobStatus, PRHeadState
+from app.services.sse_stream import append_stream_event
 
 ACTIVE_FENCEABLE_STATUSES = (
     JobStatus.QUEUED,
@@ -102,7 +103,7 @@ def advance_pr_head_and_supersede(
     state.updated_at = now
     db.flush()
 
-    superseded_jobs = (
+    stale_jobs = (
         db.query(BackgroundJob)
         .filter(
             BackgroundJob.repo_id == repo_id,
@@ -114,17 +115,29 @@ def advance_pr_head_and_supersede(
                 BackgroundJob.head_sha != normalized_sha,
             ),
         )
-        .update(
-            {
-                BackgroundJob.status: JobStatus.SUPERSEDED,
-                BackgroundJob.worker_id: None,
-                BackgroundJob.lease_expires_at: None,
-                BackgroundJob.completed_at: now,
-                BackgroundJob.last_error: f"Superseded by head_sha {normalized_sha} (token {new_token})",
-            },
-            synchronize_session="fetch",
-        )
+        .all()
     )
+    reason = f"Superseded by head_sha {normalized_sha} (token {new_token})"
+    for stale_job in stale_jobs:
+        stale_job.status = JobStatus.SUPERSEDED
+        stale_job.worker_id = None
+        stale_job.lease_expires_at = None
+        stale_job.completed_at = now
+        stale_job.last_error = reason
+        append_stream_event(
+            db,
+            stream_key=f"job:{stale_job.id}",
+            event_type="job.superseded",
+            payload={
+                "job_id": str(stale_job.id),
+                "status": JobStatus.SUPERSEDED,
+                "pr_number": pr_number,
+                "superseded_by_sha": normalized_sha,
+                "new_fencing_token": new_token,
+            },
+            commit=False,
+        )
+    superseded_jobs = len(stale_jobs)
 
     superseded_drafts = 0
     stale_drafts = (
@@ -206,6 +219,20 @@ def persist_fenced_job_outcome(
         job.lease_expires_at = None
         job.completed_at = now
         job.last_error = str(exc)
+        append_stream_event(
+            db,
+            stream_key=f"job:{job.id}",
+            event_type="job.superseded",
+            payload={
+                "job_id": str(job.id),
+                "status": JobStatus.SUPERSEDED,
+                "pr_number": job.pr_number,
+                "head_sha": job.head_sha,
+                "fencing_token": job.fencing_token,
+                "reason": str(exc),
+            },
+            commit=False,
+        )
         db.commit()
         return None, None
 
@@ -262,6 +289,23 @@ def persist_fenced_job_outcome(
     job.worker_id = None
     job.lease_expires_at = None
     job.completed_at = now
+    append_stream_event(
+        db,
+        stream_key=f"job:{job.id}",
+        event_type="job.completed",
+        payload={
+            "job_id": str(job.id),
+            "status": JobStatus.COMPLETED,
+            "analysis_id": str(analysis.id),
+            "draft_id": str(draft.id) if draft is not None else None,
+            "pr_number": job.pr_number,
+            "head_sha": job.head_sha,
+            "fencing_token": job.fencing_token,
+            "error_fingerprint": job.error_fingerprint,
+            "singleflight_role": job.singleflight_role,
+        },
+        commit=False,
+    )
     db.commit()
     db.refresh(analysis)
     if draft is not None:

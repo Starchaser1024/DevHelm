@@ -3,6 +3,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
+from app.services.rate_limiter import get_dependency_guard
 
 
 class GitHubClient:
@@ -17,28 +18,40 @@ class GitHubClient:
         return headers
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.get(f"{self.base_url}{path}", headers=self._headers(), params=params)
-            response.raise_for_status()
-            return response.json()
+        async def _call() -> Any:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+                response = await client.get(f"{self.base_url}{path}", headers=self._headers(), params=params)
+                response.raise_for_status()
+                return response.json()
+
+        return await get_dependency_guard("github").execute(_call)
 
     async def get_bytes(self, path: str, params: dict[str, Any] | None = None) -> bytes:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-            response = await client.get(f"{self.base_url}{path}", headers=self._headers(), params=params)
-            response.raise_for_status()
-            return response.content
+        async def _call() -> bytes:
+            async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+                response = await client.get(f"{self.base_url}{path}", headers=self._headers(), params=params)
+                response.raise_for_status()
+                return response.content
+
+        return await get_dependency_guard("github").execute(_call)
 
     async def post(self, path: str, payload: dict[str, Any]) -> Any:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.post(f"{self.base_url}{path}", headers=self._headers(), json=payload)
-            response.raise_for_status()
-            return response.json()
+        async def _call() -> Any:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+                response = await client.post(f"{self.base_url}{path}", headers=self._headers(), json=payload)
+                response.raise_for_status()
+                return response.json()
+
+        return await get_dependency_guard("github").execute(_call)
 
     async def patch(self, path: str, payload: dict[str, Any]) -> Any:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.patch(f"{self.base_url}{path}", headers=self._headers(), json=payload)
-            response.raise_for_status()
-            return response.json()
+        async def _call() -> Any:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+                response = await client.patch(f"{self.base_url}{path}", headers=self._headers(), json=payload)
+                response.raise_for_status()
+                return response.json()
+
+        return await get_dependency_guard("github").execute(_call)
 
     async def get_repo(self, owner: str, repo: str) -> dict[str, Any]:
         return await self.get(f"/repos/{owner}/{repo}")

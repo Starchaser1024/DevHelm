@@ -4,7 +4,7 @@ import re
 from collections.abc import AsyncIterator
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, selectinload
@@ -17,6 +17,7 @@ from app.services.chat_memory import ContextAssembler
 from app.services.code_search import search_repository_code
 from app.services.rag.indexing import sanitize_ci_log
 from app.services.rag.retrieval import search_similar_documents
+from app.services.sse_stream import append_stream_event, format_sse_event, list_stream_events_after, parse_last_event_id
 from app.services.worktree_manager import prepare_pr_worktree
 
 router = APIRouter()
@@ -32,8 +33,15 @@ PUBLIC_REASONING_PROMPT = """
 """
 
 
-def _encode_sse(event: str, data: dict) -> str:
+def _encode_sse(event: str, data: dict, event_id: int | None = None) -> str:
+    if event_id is not None:
+        return format_sse_event(event_id, event, data)
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _emit_ci_event(db: Session, stream_key: str, event: str, data: dict) -> str:
+    saved = append_stream_event(db, stream_key=stream_key, event_type=event, payload=data)
+    return format_sse_event(int(saved.id), event, data)
 
 
 def _trace_item(kind: str, title: str, content: str, status: str = "done") -> dict:
@@ -454,19 +462,34 @@ async def _stream_public_reasoning(agent: CIDebugAgent, run: WorkflowRun, payloa
         yield line
 
 
-async def _ci_analysis_sse(run_id: UUID, conversation_id: UUID | None, db: Session) -> AsyncIterator[str]:
+async def _ci_analysis_sse(
+    run_id: UUID,
+    conversation_id: UUID | None,
+    db: Session,
+    last_event_id: int = 0,
+) -> AsyncIterator[str]:
+    stream_key = f"ci:{run_id}"
+    if last_event_id > 0:
+        replayed = list_stream_events_after(db, stream_key=stream_key, last_event_id=last_event_id)
+        if replayed:
+            for item in replayed:
+                yield format_sse_event(int(item.id), item.event_type, item.payload_json or {})
+            return
+
     run = db.get(WorkflowRun, run_id)
     if run is None:
-        yield _encode_sse("error", {"message": "未找到 workflow 运行"})
+        yield _emit_ci_event(db, stream_key, "error", {"message": "未找到 workflow 运行"})
         return
     agent = CIDebugAgent()
     payload = _workflow_payload(run)
     plan = _ci_plan()
     try:
-        yield _encode_sse("trace", _trace_item("step", "制定排查计划", "\n".join(f"{index + 1}. {item}" for index, item in enumerate(plan)), "done"))
-        yield _encode_sse("trace", _trace_item("step", "执行 1/6：定位失败 job/step", f"读取 workflow「{run.name}」的 jobs、steps、状态和结论。", "running"))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("step", "制定排查计划", "\n".join(f"{index + 1}. {item}" for index, item in enumerate(plan)), "done"))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("step", "执行 1/6：定位失败 job/step", f"读取 workflow「{run.name}」的 jobs、steps、状态和结论。", "running"))
         snapshot = _prepare_ci_pr_snapshot(db, run, enabled=True)
-        yield _encode_sse(
+        yield _emit_ci_event(
+            db,
+            stream_key,
             "trace",
             _trace_item(
                 "tool",
@@ -478,21 +501,21 @@ async def _ci_analysis_sse(run_id: UUID, conversation_id: UUID | None, db: Sessi
         _augment_ci_context_with_snapshot(db, run, _query, context, counts, snapshot)
         context["plan"] = plan
         failed_job_names = [str(job.get("name")) for job in context.get("failed_jobs", []) if job.get("name")]
-        yield _encode_sse("trace", _trace_item("tool", "执行 1/6：定位失败 job/step", f"失败 job：{', '.join(failed_job_names[:3]) or '未提供'}；失败 step 数：{counts['failed_steps']}。"))
-        yield _encode_sse("trace", _trace_item("tool", "执行 2/6：提取首个错误块", str(context.get("first_error") or "日志中没有提取到明确 error 块。")))
-        yield _encode_sse("trace", _trace_item("tool", "执行 3/6：判断失败类型", "根据日志关键词、失败命令和 job/step 名称进行分类。"))
-        yield _encode_sse("trace", _trace_item("tool", "执行 4/6：搜索代码和配置", f"找到 {counts['code']} 条代码线索，其中 PR 快照代码 {counts.get('snapshot_code', 0)} 条；workflow 配置线索 {counts['workflow']} 条、日志文件路径 {counts['related_files']} 个。"))
-        yield _encode_sse("trace", _trace_item("tool", "执行 5/6：关联最近 PR", f"读取最近 PR {counts['recent_prs']} 条，会话证据 {counts['conversation']} 条。"))
-        yield _encode_sse("trace", _trace_item("thinking", "LLM 公开排查过程", "开始综合失败日志、代码配置、最近 PR 和项目文档。", "running"))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("tool", "执行 1/6：定位失败 job/step", f"失败 job：{', '.join(failed_job_names[:3]) or '未提供'}；失败 step 数：{counts['failed_steps']}。"))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("tool", "执行 2/6：提取首个错误块", str(context.get("first_error") or "日志中没有提取到明确 error 块。")))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("tool", "执行 3/6：判断失败类型", "根据日志关键词、失败命令和 job/step 名称进行分类。"))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("tool", "执行 4/6：搜索代码和配置", f"找到 {counts['code']} 条代码线索，其中 PR 快照代码 {counts.get('snapshot_code', 0)} 条；workflow 配置线索 {counts['workflow']} 条、日志文件路径 {counts['related_files']} 个。"))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("tool", "执行 5/6：关联最近 PR", f"读取最近 PR {counts['recent_prs']} 条，会话证据 {counts['conversation']} 条。"))
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("thinking", "LLM 公开排查过程", "开始综合失败日志、代码配置、最近 PR 和项目文档。", "running"))
         async for chunk in _stream_public_reasoning(agent, run, payload, context, counts):
-            yield _encode_sse("thinking_delta", {"content": chunk})
+            yield _emit_ci_event(db, stream_key, "thinking_delta", {"content": chunk})
         result = await agent.run(payload, context)
         analysis = _persist_ci_analysis(db, run, result, agent.llm.model, conversation_id, counts)
-        yield _encode_sse("trace", _trace_item("result", "执行 6/6：输出根因和阻塞判断", f"失败类型：{result.get('failure_type')}；阻塞合并：{'是' if result.get('is_merge_blocking') else '否'}。"))
-        yield _encode_sse("final", {"analysis_id": str(analysis.id), "result": result})
+        yield _emit_ci_event(db, stream_key, "trace", _trace_item("result", "执行 6/6：输出根因和阻塞判断", f"失败类型：{result.get('failure_type')}；阻塞合并：{'是' if result.get('is_merge_blocking') else '否'}。"))
+        yield _emit_ci_event(db, stream_key, "final", {"analysis_id": str(analysis.id), "result": result})
     except Exception as exc:
         db.rollback()
-        yield _encode_sse("error", {"message": f"分析失败：{exc}"})
+        yield _emit_ci_event(db, stream_key, "error", {"message": f"分析失败：{exc}"})
 
 
 @router.get("/repos/{repo_id}/workflow-runs", response_model=list[WorkflowRunResponse])
@@ -547,6 +570,13 @@ async def analyze_workflow_run(
 async def analyze_workflow_run_stream(
     run_id: UUID,
     conversation_id: UUID | None = Query(default=None),
+    last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),
+    last_event_id_query: int | None = Query(default=None, alias="last_event_id"),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    return StreamingResponse(_ci_analysis_sse(run_id, conversation_id, db), media_type="text/event-stream")
+    cursor = parse_last_event_id(last_event_id_header, last_event_id_query)
+    return StreamingResponse(
+        _ci_analysis_sse(run_id, conversation_id, db, last_event_id=cursor),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

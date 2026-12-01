@@ -6,6 +6,7 @@ import httpx
 
 from app.core.config import settings
 from app.services.context_compression import prompt_cache_model_kwargs
+from app.services.rate_limiter import CircuitOpenError, UpstreamRateLimitError, get_dependency_guard
 
 
 class LLMClient:
@@ -14,7 +15,13 @@ class LLMClient:
         self.api_key = settings.llm_api_key
         self.model = settings.llm_model
 
-    async def chat_json(self, system_prompt: str, user_payload: dict[str, Any]) -> dict[str, Any]:
+    async def chat_json(
+        self,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        *,
+        raise_on_rate_limit: bool = False,
+    ) -> dict[str, Any]:
         if not self.api_key:
             return {}
 
@@ -27,8 +34,10 @@ class LLMClient:
             "response_format": {"type": "json_object"},
         }
         payload.update(prompt_cache_model_kwargs())
-        async with httpx.AsyncClient(timeout=60) as client:
-            try:
+        guard = get_dependency_guard("llm")
+
+        async def _request() -> dict[str, Any]:
+            async with httpx.AsyncClient(timeout=60) as client:
                 response = await client.post(
                     f"{self.base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {self.api_key}"},
@@ -37,8 +46,15 @@ class LLMClient:
                 response.raise_for_status()
                 content = response.json()["choices"][0]["message"]["content"]
                 return json.loads(content)
-            except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
-                return {}
+
+        try:
+            return await guard.execute(_request)
+        except (UpstreamRateLimitError, CircuitOpenError):
+            if raise_on_rate_limit:
+                raise
+            return {}
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+            return {}
 
     async def chat_text(self, system_prompt: str, user_message: str) -> str:
         if not self.api_key:
