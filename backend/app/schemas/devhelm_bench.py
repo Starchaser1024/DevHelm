@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.verifier import SandboxPolicy, VerificationTransition
 from app.services.evals.recall_ablation import RecallAblationReport
 from app.services.rag.troubleshooting_retrieval import TroubleshootingDocument
+
+FORBIDDEN_KB_ORACLE_KEYS: frozenset[str] = frozenset(
+    {
+        "root_cause_category",
+        "ground_truth",
+        "should_block",
+        "pr_introduced",
+        "expected_transition",
+        "expected_doc_ids",
+    }
+)
 
 
 class BenchVerificationSpec(BaseModel):
@@ -37,7 +49,7 @@ class BenchVerificationSpec(BaseModel):
 class BenchCaseInput(BaseModel):
     """Blind observable payload passed to retrievers, verifiers, and agents."""
 
-    case_id: str = Field(min_length=1)
+    blind_id: str = Field(min_length=8)
     repo: str = Field(min_length=1)
     pr_number: int | None = None
     issue_number: int | None = None
@@ -79,8 +91,15 @@ class BenchCase(BaseModel):
     ground_truth: BenchCaseGroundTruth
 
     def to_blind_input(self) -> BenchCaseInput:
+        opaque_id = hashlib.sha256(self.case_id.encode("utf-8")).hexdigest()[:12]
+        blind_spec = None
+        if self.verification_spec is not None:
+            blind_spec = self.verification_spec.model_copy(
+                deep=True,
+                update={"name": f"check-{opaque_id}"},
+            )
         return BenchCaseInput(
-            case_id=self.case_id,
+            blind_id=opaque_id,
             repo=self.repo,
             pr_number=self.pr_number,
             issue_number=self.issue_number,
@@ -92,7 +111,7 @@ class BenchCase(BaseModel):
             ci_conclusion=self.ci_conclusion,
             ci_failed_runs=self.ci_failed_runs,
             project_documents=[dict(item) for item in self.project_documents],
-            verification_spec=self.verification_spec.model_copy(deep=True) if self.verification_spec else None,
+            verification_spec=blind_spec,
         )
 
 
@@ -103,6 +122,16 @@ class BenchDataset(BaseModel):
     description: str = ""
     knowledge_base: list[TroubleshootingDocument] = Field(default_factory=list)
     cases: list[BenchCase] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _reject_oracle_metadata_in_knowledge_base(self) -> "BenchDataset":
+        for doc in self.knowledge_base:
+            leaked = FORBIDDEN_KB_ORACLE_KEYS & set(doc.metadata.keys())
+            if leaked:
+                raise ValueError(
+                    f"Knowledge document {doc.doc_id!r} contains forbidden oracle metadata keys: {sorted(leaked)}"
+                )
+        return self
 
 
 class BenchCaseResult(BaseModel):

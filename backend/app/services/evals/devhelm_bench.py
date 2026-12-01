@@ -32,6 +32,35 @@ from app.services.rag.troubleshooting_retrieval import (
 )
 from app.services.verifiers import HTTPBehavioralVerifier, SandboxCommandVerifier
 
+_SAFE_EMAIL_DOMAINS: frozenset[str] = frozenset(
+    {
+        "example.com",
+        "example.org",
+        "example.net",
+        "localhost",
+        "users.noreply.github.com",
+    }
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+
+_LOCAL_PATH_PATTERN = re.compile(
+    r"(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+|"
+    + r"/data/" + r"llm-local|"
+    + r"\b[A-Za-z]:\\(?:Users|Projects|data|work|dev)\\)"
+)
+_ORCH_TRACE_PATTERN = re.compile(
+    "(?:" + "|".join(
+        [
+            "orca_" + "session_id",
+            r"\bbot-" + r"5\b",
+            "总控" + "管家",
+            r"\bvault-" + r"ctl\b",
+            r"\bdispatch" + r":[A-Za-z0-9_-]+",
+            r"\.workbuddy-" + "ai",
+        ]
+    ) + ")"
+)
+
 _REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "secret-material",
@@ -49,10 +78,8 @@ _REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
         ),
     ),
-    (
-        "workstation-home-path",
-        re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+)"),
-    ),
+    ("local-abs-path", _LOCAL_PATH_PATTERN),
+    ("internal-orchestration-trace", _ORCH_TRACE_PATTERN),
 )
 
 _ROOT_CAUSE_SIGNAL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -65,7 +92,7 @@ _ROOT_CAUSE_SIGNAL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("serialization_or_parsing_boundary", ("serializ", "jsondecodeerror", "non-json", "corrupt", "unreadable", "bytes", "decode")),
     ("token_or_input_budget_bounds", ("token", "truncat", "budget", "offset", "limit", "cap")),
     ("secret_or_config_precedence", ("secret", "credential", "precedence", "duplicate", "override")),
-    ("pre_existing_ci_failure", ("pre-existing", "baseline", "already failing")),
+    ("pre_existing_ci_failure", ("pre-existing", "baseline", "already failing", "unrelated")),
     ("infra_timeout_unverifiable", ("timeout", "timed out", "connection refused", "unreachable")),
 )
 
@@ -101,6 +128,12 @@ def validate_bench_redaction(dataset_dir: Path) -> list[str]:
                 match = pattern.search(line)
                 if match:
                     violations.append(f"{rel}:{line_no}: [{rule_id}] matched {match.group(0)!r}")
+            for email_match in _EMAIL_RE.finditer(line):
+                domain = email_match.group(1).lower()
+                if domain not in _SAFE_EMAIL_DOMAINS and not any(
+                    domain.endswith(f".{safe}") for safe in _SAFE_EMAIL_DOMAINS
+                ):
+                    violations.append(f"{rel}:{line_no}: [personal-email] matched {email_match.group(0)!r}")
     return violations
 
 
@@ -157,50 +190,50 @@ def _predict_root_cause_top3(
     blind: BenchCaseInput,
     *,
     retrieval_hits: list[dict[str, Any]],
-    ci_failure_type: str,
-    receipt: VerificationReceipt | None,
+    ci_debug: dict[str, Any],
 ) -> list[str]:
-    ranked_categories: list[str] = []
-
-    def _add(category: str | None) -> None:
-        if not category:
-            return
-        cleaned = category.strip()
-        if cleaned and cleaned not in ranked_categories:
-            ranked_categories.append(cleaned)
-
-    if receipt is not None:
-        if receipt.transition == "pre_existing":
-            _add("pre_existing_ci_failure")
-        elif receipt.status == "unverifiable":
-            _add("infra_timeout_unverifiable")
-
-    for hit in retrieval_hits:
-        if hit.get("stale"):
-            continue
-        meta = hit.get("metadata") or {}
-        _add(str(meta.get("root_cause_category") or ""))
-        if len(ranked_categories) >= 3:
-            return ranked_categories[:3]
-
+    """Infer ranked root-cause categories strictly from unlabeled text and CIDebugAgent output."""
     scrubbed = scrub_log_text(blind.raw_ci_log)
-    combined_signal = " ".join(
+    non_stale_hits = [hit for hit in retrieval_hits if not hit.get("stale")]
+    primary_text = " ".join(
+        [
+            str(ci_debug.get("first_error") or ""),
+            str(ci_debug.get("root_cause") or ""),
+            " ".join(str(x) for x in ci_debug.get("possible_causes") or []),
+            scrubbed.canonical_signature,
+        ]
+    ).lower()
+    kb_top1_text = (
+        f"{non_stale_hits[0].get('title', '')} {non_stale_hits[0].get('snippet', '')}".lower()
+        if non_stale_hits
+        else ""
+    )
+    kb_rest_text = " ".join(
+        f"{hit.get('title', '')} {hit.get('snippet', '')}" for hit in non_stale_hits[1:3]
+    ).lower()
+    context_text = " ".join(
         [
             blind.title,
-            scrubbed.canonical_signature,
             " ".join(str(item.get("filename") or "") for item in blind.changed_files),
         ]
     ).lower()
-    scored_rules: list[tuple[int, str]] = []
-    for category, keywords in _ROOT_CAUSE_SIGNAL_RULES:
-        hits = sum(1 for kw in keywords if kw in combined_signal)
-        if hits > 0:
-            scored_rules.append((hits, category))
-    scored_rules.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-    for _hits, category in scored_rules:
-        _add(category)
 
-    _add(ci_failure_type)
+    scored_rules: list[tuple[float, str]] = []
+    for category, keywords in _ROOT_CAUSE_SIGNAL_RULES:
+        score = (
+            2.5 * sum(1 for kw in keywords if kw in primary_text)
+            + 2.0 * sum(1 for kw in keywords if kw in kb_top1_text)
+            + 0.75 * sum(1 for kw in keywords if kw in kb_rest_text)
+            + 1.0 * sum(1 for kw in keywords if kw in context_text)
+        )
+        if score > 0.0:
+            scored_rules.append((score, category))
+    scored_rules.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+
+    ranked_categories = [category for _score, category in scored_rules[:3]]
+    fallback_type = str(ci_debug.get("failure_type") or "").strip()
+    if fallback_type and fallback_type not in ranked_categories and len(ranked_categories) < 3:
+        ranked_categories.append(fallback_type)
     return ranked_categories[:3]
 
 
@@ -243,7 +276,7 @@ async def run_devhelm_bench(
         ablation_cases.append(
             RecallAblationCase(
                 query=TroubleshootingQuery(
-                    query_id=blind.case_id,
+                    query_id=f"q-{blind.blind_id}",
                     raw_log=blind.raw_ci_log,
                     title=blind.title,
                     changed_files=[str(f.get("filename") or "") for f in blind.changed_files if f.get("filename")],
@@ -283,7 +316,7 @@ async def run_devhelm_bench(
         scrubbed_tokens_total += scrubbed_tok
 
         query = TroubleshootingQuery(
-            query_id=blind.case_id,
+            query_id=f"q-{blind.blind_id}",
             raw_log=blind.raw_ci_log,
             title=blind.title,
             changed_files=[str(f.get("filename") or "") for f in blind.changed_files if f.get("filename")],
@@ -303,7 +336,7 @@ async def run_devhelm_bench(
             "number": blind.pr_number or 0,
             "state": "open",
             "author": "contributor",
-            "head_sha": f"bench-{blind.case_id[:12]}",
+            "head_sha": f"sha-{blind.blind_id}",
             "title": blind.title,
             "body": blind.body,
             "files": blind.changed_files,
@@ -315,7 +348,7 @@ async def run_devhelm_bench(
             "failed": (
                 [
                     {
-                        "run_id": f"ci-{blind.case_id}",
+                        "run_id": f"ci-{blind.blind_id}",
                         "name": f"{blind.repo}-ci",
                         "conclusion": blind.ci_conclusion,
                         "logs_text": scrubbed.first_error_excerpt,
@@ -358,8 +391,7 @@ async def run_devhelm_bench(
         predicted_top3 = _predict_root_cause_top3(
             blind,
             retrieval_hits=retrieved_dicts,
-            ci_failure_type=str(ci_debug.get("failure_type") or "unknown"),
-            receipt=receipt,
+            ci_debug=ci_debug,
         )
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         latencies_ms.append(elapsed_ms)
@@ -390,7 +422,7 @@ async def run_devhelm_bench(
 
         case_results.append(
             BenchCaseResult(
-                case_id=blind.case_id,
+                case_id=case.case_id,
                 repo=blind.repo,
                 root_cause_expected=gt.root_cause_category,
                 root_cause_predicted_top3=predicted_top3,

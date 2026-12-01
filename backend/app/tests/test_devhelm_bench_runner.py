@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from app.schemas.devhelm_bench import (
     BenchCase,
@@ -49,7 +50,6 @@ def _write_synthetic_dataset(root: Path) -> Path:
                 error_signature=sig_ws,
                 stale=True,
                 superseded_by="kb-ws-fresh",
-                metadata={"root_cause_category": "whitespace_or_empty_handling"},
             ),
             TroubleshootingDocument(
                 doc_id="kb-ws-fresh",
@@ -58,7 +58,6 @@ def _write_synthetic_dataset(root: Path) -> Path:
                 source_type="knowledge_file",
                 error_fingerprint=fp_ws,
                 stale=False,
-                metadata={"root_cause_category": "whitespace_or_empty_handling"},
             ),
             TroubleshootingDocument(
                 doc_id="kb-pre-fresh",
@@ -67,7 +66,6 @@ def _write_synthetic_dataset(root: Path) -> Path:
                 source_type="issue",
                 error_fingerprint=fp_pre,
                 stale=False,
-                metadata={"root_cause_category": "pre_existing_ci_failure"},
             ),
         ],
         cases=[
@@ -157,11 +155,16 @@ def _write_synthetic_dataset(root: Path) -> Path:
     return root
 
 
-def test_blind_input_strips_all_ground_truth_fields() -> None:
+def test_blind_input_strips_ground_truth_and_anonymizes_case_id() -> None:
     case = BenchCase(
-        case_id="leak-check",
+        case_id="repo-42-regression",
         repo="example/repo",
         title="Sample case",
+        verification_spec=BenchVerificationSpec(
+            kind="sandbox_command",
+            name="repo-42-regression-check",
+            candidate_command=["$PYTHON", "-c", "pass"],
+        ),
         ground_truth=BenchCaseGroundTruth(
             root_cause_category="concurrency_transaction_race",
             pr_introduced=True,
@@ -169,11 +172,51 @@ def test_blind_input_strips_all_ground_truth_fields() -> None:
             expected_doc_ids=["doc-1"],
         ),
     )
-    blind_dict = case.to_blind_input().model_dump()
+    blind = case.to_blind_input()
+    blind_dict = blind.model_dump()
+    assert "case_id" not in blind_dict
     assert "ground_truth" not in blind_dict
     assert "should_block" not in blind_dict
     assert "root_cause_category" not in blind_dict
     assert "expected_doc_ids" not in blind_dict
+    assert "regression" not in blind.blind_id
+    assert blind.verification_spec is not None
+    assert "regression" not in blind.verification_spec.name
+
+
+def test_bench_dataset_rejects_oracle_kb_metadata_and_unsafe_harness_path() -> None:
+    with pytest.raises(ValidationError, match="forbidden oracle metadata"):
+        BenchDataset(
+            dataset_name="leaky",
+            knowledge_base=[
+                TroubleshootingDocument(
+                    doc_id="doc-1",
+                    title="Doc",
+                    content="Content",
+                    metadata={"root_cause_category": "concurrency_transaction_race"},
+                )
+            ],
+            cases=[
+                BenchCase(
+                    case_id="c1",
+                    repo="example/repo",
+                    title="Case",
+                    ground_truth=BenchCaseGroundTruth(
+                        root_cause_category="concurrency_transaction_race",
+                        pr_introduced=True,
+                        should_block=True,
+                    ),
+                )
+            ],
+        )
+
+    with pytest.raises(ValidationError, match="Unsafe harness_rel_dir"):
+        BenchVerificationSpec(
+            kind="sandbox_command",
+            name="traversal",
+            harness_rel_dir="../escape",
+            candidate_command=["$PYTHON", "-c", "pass"],
+        )
 
 
 @pytest.mark.asyncio
@@ -198,13 +241,23 @@ async def test_devhelm_bench_runner_computes_metrics_and_monochrome_output(tmp_p
     assert "| Mode |" in md_report
 
 
-def test_validate_bench_redaction_catches_leaked_private_ip(tmp_path: Path) -> None:
+def test_validate_bench_redaction_catches_private_ip_personal_email_and_allows_example_domain(tmp_path: Path) -> None:
     dirty = tmp_path / "dirty.json"
     synthetic_rfc1918 = ".".join(["192", "168", "10", "42"])
-    dirty.write_text(json.dumps({"host": synthetic_rfc1918}), encoding="utf-8")
+    dirty.write_text(
+        json.dumps(
+            {
+                "host": synthetic_rfc1918,
+                "personal": "alice@university.edu.cn",
+                "safe": "contributor@example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
     violations = validate_bench_redaction(tmp_path)
-    assert len(violations) == 1
-    assert "private-lan-ip" in violations[0]
+    assert any("private-lan-ip" in item for item in violations)
+    assert any("personal-email" in item and "alice@university.edu.cn" in item for item in violations)
+    assert not any("contributor@example.com" in item for item in violations)
 
 
 def test_run_devhelm_bench_cli_monochrome_and_json_output(tmp_path: Path) -> None:
