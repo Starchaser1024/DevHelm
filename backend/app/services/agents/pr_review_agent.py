@@ -165,7 +165,8 @@ class PRReviewAgent(BaseAgent):
 
         existing_ids = {item.get("finding_id") for item in normalized_findings if item.get("finding_id")}
         for fb_item in fallback.get("review_findings") or []:
-            if str(fb_item.get("finding_id") or "").startswith("acceptance-") and fb_item.get("finding_id") not in existing_ids:
+            fid = str(fb_item.get("finding_id") or "")
+            if fid.startswith(("acceptance-", "sandbox-", "verifier-")) and fid not in existing_ids:
                 normalized_findings.insert(0, fb_item)
 
         merged["review_findings"] = normalized_findings

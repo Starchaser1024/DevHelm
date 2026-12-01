@@ -39,7 +39,7 @@ class IssueAnalysisOutput(BaseModel):
     confidence: float = Field(ge=0, le=1)
 
 
-PRCitationSourceType = Literal["diff", "ci", "issue", "doc", "acceptance_report"]
+PRCitationSourceType = Literal["diff", "ci", "issue", "doc", "acceptance_report", "sandbox_verifier"]
 
 
 class PRReviewCitation(BaseModel):

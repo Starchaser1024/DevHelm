@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from app.schemas.analysis import CIDebugOutput, PRReviewOutput
+from app.schemas.verifier import SandboxCommandSpec, SandboxPolicy
+from app.services.agents.ci_debug_agent import CIDebugAgent
+from app.services.agents.pr_review_agent import PRReviewAgent
+from app.services.verifiers import SandboxCommandVerifier
+
+
+class _NoopLLM:
+    async def chat_json(self, system_prompt: str, user_payload: dict) -> dict:
+        return {}
+
+
+def _sample_pr() -> dict:
+    return {
+        "number": 501,
+        "state": "open",
+        "author": "contributor",
+        "head_sha": "abc123def456",
+        "title": "Fix retry queue backoff",
+        "body": "Handles edge case in retry backoff.",
+        "files": [
+            {
+                "filename": "backend/app/services/retry.py",
+                "additions": 4,
+                "deletions": 2,
+                "patch": "@@ -10,4 +10,6 @@\n-    delay = base\n+    delay = max(base, 1)\n",
+            },
+            {
+                "filename": "backend/app/tests/test_retry.py",
+                "additions": 6,
+                "deletions": 0,
+                "patch": "@@ -1,0 +1,6 @@\n+def test_retry_min():\n+    assert True\n",
+            },
+        ],
+        "comments": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_pr_review_escalates_p1_only_on_deterministic_failure_receipt() -> None:
+    verifier = SandboxCommandVerifier()
+    regression_receipt = verifier.verify(
+        SandboxCommandSpec(
+            name="retry-regression-check",
+            staged_files={
+                "base.py": "assert True\n",
+                "cand.py": "raise AssertionError('retry delay overflow')\n",
+            },
+            baseline_command=[sys.executable, "base.py"],
+            candidate_command=[sys.executable, "cand.py"],
+        )
+    )
+    agent = PRReviewAgent(llm=_NoopLLM())  # type: ignore[arg-type]
+    output = await agent.run(
+        _sample_pr(),
+        {
+            "ci_summary": {"recent_runs": 1, "failed_runs": 0, "failed": []},
+            "verification_receipts": [regression_receipt.model_dump()],
+        },
+    )
+    validated = PRReviewOutput.model_validate(output)
+    assert validated.merge_recommendation == "修改后合入"
+    assert any(item.severity == "P1" and item.blocking for item in validated.blocking_findings)
+    assert any(c.source_type == "sandbox_verifier" for c in validated.citations)
+
+
+@pytest.mark.asyncio
+async def test_pr_review_pre_existing_and_unverifiable_receipts_do_not_false_block() -> None:
+    verifier = SandboxCommandVerifier()
+    pre_existing = verifier.verify(
+        SandboxCommandSpec(
+            name="unrelated-suite",
+            staged_files={"fail.py": "raise RuntimeError('baseline broken')\n"},
+            baseline_command=[sys.executable, "fail.py"],
+            candidate_command=[sys.executable, "fail.py"],
+        )
+    )
+    unverifiable = verifier.verify(
+        SandboxCommandSpec(
+            name="flaky-timeout",
+            candidate_command=[sys.executable, "-c", "import time; time.sleep(5)"],
+            policy=SandboxPolicy(timeout_seconds=0.2),
+        )
+    )
+    agent = PRReviewAgent(llm=_NoopLLM())  # type: ignore[arg-type]
+
+    for receipt, expected_gap in [
+        (pre_existing, "pre_existing_failure"),
+        (unverifiable, "sandbox_unverifiable"),
+    ]:
+        output = await agent.run(
+            _sample_pr(),
+            {
+                "ci_summary": {
+                    "recent_runs": 1,
+                    "failed_runs": 1,
+                    "failed": [{"run_id": "ci-9", "name": "upstream-ci", "conclusion": "failure", "logs_text": "ERROR fail"}],
+                },
+                "verification_receipts": [receipt.model_dump()],
+            },
+        )
+        validated = PRReviewOutput.model_validate(output)
+        assert not validated.blocking_findings
+        assert any(gap.category == expected_gap for gap in validated.evidence_gaps)
+
+
+@pytest.mark.asyncio
+async def test_ci_debug_agent_respects_pre_existing_and_unverifiable_receipts() -> None:
+    verifier = SandboxCommandVerifier()
+    pre_existing = verifier.verify(
+        SandboxCommandSpec(
+            name="baseline-repro",
+            staged_files={"fail.py": "raise RuntimeError('already failing on main')\n"},
+            baseline_command=[sys.executable, "fail.py"],
+            candidate_command=[sys.executable, "fail.py"],
+        )
+    )
+    ci_agent = CIDebugAgent(llm=_NoopLLM())  # type: ignore[arg-type]
+    output = await ci_agent.run(
+        {
+            "name": "unit-tests",
+            "status": "completed",
+            "conclusion": "failure",
+            "jobs": [{"name": "pytest", "conclusion": "failure", "steps": [{"name": "test", "conclusion": "failure"}]}],
+            "logs_text": "2026-12-01T10:00:00Z FAILED tests/test_legacy.py - RuntimeError: already failing on main",
+        },
+        {
+            "verification_receipt": pre_existing.model_dump(),
+            "retrieved_knowledge": [
+                {"title": "Stale legacy note", "stale": True, "metadata": {"stale": True}},
+                {"title": "Known baseline flake", "stale": False, "metadata": {"stale": False}},
+            ],
+        },
+    )
+    validated = CIDebugOutput.model_validate(output)
+    assert validated.is_merge_blocking is False
+    assert "pre_existing" in validated.blocking_reason
+    assert any("Known baseline flake" in cause for cause in validated.possible_causes)
+    assert all("Stale legacy note" not in cause for cause in validated.possible_causes)
