@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -63,19 +63,75 @@ def advance_pr_head_and_supersede(
     normalized_sha = head_sha.strip()
     now = datetime.now(timezone.utc)
 
-    state = _load_pr_head_state(db, repo_id=repo_id, pr_number=pr_number, lock_row=True)
-    if state is None:
-        try:
-            with db.begin_nested():
-                state = PRHeadState(
-                    repo_id=repo_id,
+    if _supports_row_locks(db):
+        # Single atomic upsert avoids PostgreSQL SAVEPOINT subtransaction contention under burst load.
+        row = db.execute(
+            text(
+                """
+                INSERT INTO pr_head_states (id, repo_id, pr_number, latest_head_sha, fencing_token, updated_at)
+                VALUES (:id, :repo_id, :pr_number, :sha, 1, :now)
+                ON CONFLICT (repo_id, pr_number) DO UPDATE
+                SET fencing_token = CASE
+                        WHEN pr_head_states.latest_head_sha = EXCLUDED.latest_head_sha
+                        THEN pr_head_states.fencing_token
+                        ELSE pr_head_states.fencing_token + 1
+                    END,
+                    latest_head_sha = EXCLUDED.latest_head_sha,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING fencing_token, (xmax = 0) AS inserted,
+                          (SELECT count(*) FROM background_jobs
+                           WHERE repo_id = :repo_id
+                             AND pr_number = :pr_number
+                             AND status IN ('queued', 'running', 'waiting_singleflight')
+                             AND (head_sha IS DISTINCT FROM :sha)) AS stale_candidates
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "repo_id": repo_id,
+                "pr_number": pr_number,
+                "sha": normalized_sha,
+                "now": now,
+            },
+        ).one()
+        new_token = int(row.fencing_token)
+        inserted = bool(row.inserted)
+        stale_candidates = int(row.stale_candidates)
+        if inserted or (new_token == 1 and stale_candidates == 0):
+            return FencingDecision(
+                pr_number=pr_number,
+                head_sha=normalized_sha,
+                fencing_token=new_token,
+                superseded_jobs=0,
+                superseded_drafts=0,
+            )
+    else:
+        state = _load_pr_head_state(db, repo_id=repo_id, pr_number=pr_number, lock_row=True)
+        if state is None:
+            try:
+                with db.begin_nested():
+                    state = PRHeadState(
+                        repo_id=repo_id,
+                        pr_number=pr_number,
+                        latest_head_sha=normalized_sha,
+                        fencing_token=1,
+                        updated_at=now,
+                    )
+                    db.add(state)
+                    db.flush()
+                return FencingDecision(
                     pr_number=pr_number,
-                    latest_head_sha=normalized_sha,
-                    fencing_token=1,
-                    updated_at=now,
+                    head_sha=normalized_sha,
+                    fencing_token=state.fencing_token,
+                    superseded_jobs=0,
+                    superseded_drafts=0,
                 )
-                db.add(state)
-                db.flush()
+            except IntegrityError:
+                state = _load_pr_head_state(db, repo_id=repo_id, pr_number=pr_number, lock_row=True)
+                if state is None:
+                    raise
+
+        if state.latest_head_sha == normalized_sha:
             return FencingDecision(
                 pr_number=pr_number,
                 head_sha=normalized_sha,
@@ -83,25 +139,12 @@ def advance_pr_head_and_supersede(
                 superseded_jobs=0,
                 superseded_drafts=0,
             )
-        except IntegrityError:
-            state = _load_pr_head_state(db, repo_id=repo_id, pr_number=pr_number, lock_row=True)
-            if state is None:
-                raise
 
-    if state.latest_head_sha == normalized_sha:
-        return FencingDecision(
-            pr_number=pr_number,
-            head_sha=normalized_sha,
-            fencing_token=state.fencing_token,
-            superseded_jobs=0,
-            superseded_drafts=0,
-        )
-
-    new_token = int(state.fencing_token) + 1
-    state.latest_head_sha = normalized_sha
-    state.fencing_token = new_token
-    state.updated_at = now
-    db.flush()
+        new_token = int(state.fencing_token) + 1
+        state.latest_head_sha = normalized_sha
+        state.fencing_token = new_token
+        state.updated_at = now
+        db.flush()
 
     stale_jobs = (
         db.query(BackgroundJob)

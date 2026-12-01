@@ -186,8 +186,8 @@ def ingest_webhook_delivery(
             log_size_bytes=existing.log_size_bytes,
         )
 
-    repo = db.query(Repository).filter(Repository.full_name == full_name).one_or_none()
-    if repo is None:
+    repo_row = db.query(Repository.id).filter(Repository.full_name == full_name).one_or_none()
+    if repo_row is None:
         return WebhookIngestResult(
             accepted=False,
             duplicate=False,
@@ -196,6 +196,7 @@ def ingest_webhook_delivery(
             action="rejected",
             reason=f"{full_name} is not connected",
         )
+    repo_id = repo_row[0]
 
     pr_number, head_sha = extract_pr_and_sha(event_type, payload)
     raw_log = extract_ci_log_text(payload)
@@ -206,7 +207,7 @@ def ingest_webhook_delivery(
         delivery = WebhookDelivery(
             delivery_id=delivery_id,
             event_type=event_type,
-            repo_id=repo.id,
+            repo_id=repo_id,
             repo_full_name=full_name,
             pr_number=pr_number,
             head_sha=head_sha,
@@ -234,7 +235,7 @@ def ingest_webhook_delivery(
             delivery_id=delivery_id,
             event=event_type,
             action="ignored",
-            repo_id=str(repo.id),
+            repo_id=str(repo_id),
         )
 
     job_type = classify_job_type(event_type, payload, has_log=bool(raw_log))
@@ -242,7 +243,7 @@ def ingest_webhook_delivery(
     delivery = WebhookDelivery(
         delivery_id=delivery_id,
         event_type=event_type,
-        repo_id=repo.id,
+        repo_id=repo_id,
         repo_full_name=full_name,
         pr_number=pr_number,
         head_sha=head_sha,
@@ -279,7 +280,7 @@ def ingest_webhook_delivery(
     superseded_jobs = 0
     effective_fencing_hook = advance_pr_head_and_supersede if fencing_hook is None else fencing_hook
     if effective_fencing_hook is not None and pr_number is not None and head_sha:
-        decision = effective_fencing_hook(db, repo_id=repo.id, pr_number=pr_number, head_sha=head_sha)
+        decision = effective_fencing_hook(db, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)
         fencing_token = decision.fencing_token
         superseded_jobs = decision.superseded_jobs
 
@@ -287,8 +288,10 @@ def ingest_webhook_delivery(
     if job_type == "ci_failure_triage":
         wf_payload = payload.get("workflow_run") or payload.get("check_run") or {}
         now = datetime.now(timezone.utc)
+        workflow_run_id = uuid.uuid4()
         run = WorkflowRun(
-            repo_id=repo.id,
+            id=workflow_run_id,
+            repo_id=repo_id,
             github_run_id=wf_payload.get("id") if isinstance(wf_payload.get("id"), int) else None,
             name=str(wf_payload.get("name") or payload.get("workflow_name") or "CI"),
             status=str(wf_payload.get("status") or "completed"),
@@ -304,8 +307,6 @@ def ingest_webhook_delivery(
             updated_at=now,
         )
         db.add(run)
-        db.flush()
-        workflow_run_id = run.id
 
     job_payload: dict[str, Any] = {
         "event": event_type,
@@ -328,7 +329,7 @@ def ingest_webhook_delivery(
 
     job = BackgroundJob(
         id=job_id,
-        repo_id=repo.id,
+        repo_id=repo_id,
         job_type=job_type,
         delivery_id=delivery_id,
         pr_number=pr_number,
@@ -349,7 +350,7 @@ def ingest_webhook_delivery(
         delivery_id=delivery_id,
         event=event_type,
         action="enqueued",
-        repo_id=str(repo.id),
+        repo_id=str(repo_id),
         job_id=str(job.id),
         workflow_run_id=str(workflow_run_id) if workflow_run_id else None,
         pr_number=pr_number,

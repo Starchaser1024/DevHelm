@@ -18,7 +18,7 @@ from app.services.agents.ci_debug_agent import CIDebugAgent
 from app.services.fencing import persist_fenced_job_outcome
 from app.services.job_queue import FairJobQueue
 from app.services.log_fingerprint import scrub_log_text
-from app.services.object_storage import LogObjectStore
+from app.services.object_storage import LogObjectStore, get_default_object_store
 from app.services.rate_limiter import CircuitOpenError, UpstreamRateLimitError
 from app.services.singleflight import (
     acquire_or_join_singleflight,
@@ -75,7 +75,7 @@ class StatelessWorker:
             else int(singleflight_window_seconds)
         )
         self.queue = FairJobQueue(per_repo_max_inflight=per_repo_max_inflight)
-        self.object_store = object_store or LogObjectStore()
+        self.object_store = object_store or get_default_object_store()
         self.ci_agent_factory = ci_agent_factory
         self._stop_event = asyncio.Event()
         self._active_tasks: set[asyncio.Task[None]] = set()

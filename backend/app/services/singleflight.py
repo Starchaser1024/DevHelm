@@ -158,6 +158,35 @@ def acquire_or_join_singleflight(
         job.worker_id = None
         job.lease_expires_at = None
         db.commit()
+
+        # Re-check group state after committing WAITING_SINGLEFLIGHT to close the
+        # lost-wakeup window when the leader finishes fanout concurrently.
+        refreshed = db.get(SingleflightGroup, group.id)
+        if refreshed is not None and refreshed.status == SingleflightStatus.COMPLETED and refreshed.result_json is not None:
+            claimed_late = (
+                db.query(BackgroundJob)
+                .filter(
+                    BackgroundJob.id == job.id,
+                    BackgroundJob.status == JobStatus.WAITING_SINGLEFLIGHT,
+                )
+                .update(
+                    {BackgroundJob.status: JobStatus.RUNNING},
+                    synchronize_session=False,
+                )
+            )
+            if claimed_late == 1:
+                db.query(SingleflightGroup).filter(SingleflightGroup.id == group.id).update(
+                    {SingleflightGroup.saved_llm_calls: SingleflightGroup.saved_llm_calls + 1},
+                    synchronize_session=False,
+                )
+                db.commit()
+                return SingleflightAcquisition(
+                    role="follower_cached",
+                    group_id=group.id,
+                    result_json=dict(refreshed.result_json),
+                    model_name=refreshed.model_name,
+                )
+            db.commit()
         return SingleflightAcquisition(role="follower_wait", group_id=group.id)
 
     raise RuntimeError(f"Failed to coordinate singleflight group for fingerprint {fingerprint}")
@@ -208,6 +237,19 @@ def complete_singleflight_leader_and_fanout(
     followers_completed = 0
     followers_superseded = 0
     for follower in waiting_followers:
+        # Claim each waiting follower via CAS so concurrent zombie-reaper sweeps cannot
+        # double-fanout or double-count saved_llm_calls.
+        claimed = (
+            db.query(BackgroundJob)
+            .filter(
+                BackgroundJob.id == follower.id,
+                BackgroundJob.status == JobStatus.WAITING_SINGLEFLIGHT,
+            )
+            .update({BackgroundJob.status: JobStatus.RUNNING}, synchronize_session=False)
+        )
+        db.commit()
+        if claimed != 1:
+            continue
         follower_create_draft = bool((follower.payload_json or {}).get("create_action_draft", create_draft))
         analysis, _draft = persist_fenced_job_outcome(
             db,
@@ -224,7 +266,7 @@ def complete_singleflight_leader_and_fanout(
         else:
             followers_superseded += 1
 
-    if group is not None and (followers_completed + followers_superseded) > 0:
+    if group is not None and followers_completed > 0:
         db.query(SingleflightGroup).filter(SingleflightGroup.id == group_id).update(
             {SingleflightGroup.saved_llm_calls: SingleflightGroup.saved_llm_calls + followers_completed},
             synchronize_session=False,

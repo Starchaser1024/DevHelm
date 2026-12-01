@@ -23,11 +23,11 @@ class CIDebugAgent(BaseAgent):
         raise_on_rate_limit: bool = False,
     ) -> dict[str, Any]:
         fallback = self._fallback_debug(input_data, context)
-        llm_output = await self.llm.chat_json(
-            CI_DEBUG_PROMPT,
-            {"workflow_run": input_data, "context": context},
-            raise_on_rate_limit=raise_on_rate_limit,
-        )
+        payload = {"workflow_run": input_data, "context": context}
+        if raise_on_rate_limit:
+            llm_output = await self.llm.chat_json(CI_DEBUG_PROMPT, payload, raise_on_rate_limit=True)
+        else:
+            llm_output = await self.llm.chat_json(CI_DEBUG_PROMPT, payload)
         if llm_output:
             try:
                 return CIDebugOutput.model_validate(self._merge_with_fallback(llm_output, fallback)).model_dump()

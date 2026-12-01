@@ -9,7 +9,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import BackgroundJob, JobStatus, SingleflightRole
+from app.db.models import BackgroundJob, JobStatus, SingleflightGroup, SingleflightRole, SingleflightStatus
+from app.services.fencing import persist_fenced_job_outcome
 from app.services.singleflight import fail_singleflight_leader_and_release_followers
 from app.services.sse_stream import append_stream_event
 
@@ -199,12 +200,57 @@ class FairJobQueue:
             )
             .all()
         )
-        if not expired_jobs:
-            return ReapReport(requeued=0, moved_to_dlq=0, released_followers=0)
-
         requeued = 0
         moved_to_dlq = 0
         released_followers = 0
+
+        # Sweep any WAITING_SINGLEFLIGHT followers whose group already completed or failed.
+        stranded_followers = (
+            db.query(BackgroundJob)
+            .filter(
+                BackgroundJob.status == JobStatus.WAITING_SINGLEFLIGHT,
+                BackgroundJob.singleflight_group_id.is_not(None),
+            )
+            .limit(100)
+            .all()
+        )
+        for follower in stranded_followers:
+            group = db.get(SingleflightGroup, follower.singleflight_group_id)
+            if group is None or group.status == SingleflightStatus.FAILED:
+                follower.status = JobStatus.QUEUED
+                follower.singleflight_group_id = None
+                follower.singleflight_role = None
+                follower.available_at = now
+                db.commit()
+                released_followers += 1
+            elif group.status == SingleflightStatus.COMPLETED and group.result_json is not None:
+                claimed = (
+                    db.query(BackgroundJob)
+                    .filter(
+                        BackgroundJob.id == follower.id,
+                        BackgroundJob.status == JobStatus.WAITING_SINGLEFLIGHT,
+                    )
+                    .update({BackgroundJob.status: JobStatus.RUNNING}, synchronize_session=False)
+                )
+                db.commit()
+                if claimed != 1:
+                    continue
+                analysis, _draft = persist_fenced_job_outcome(
+                    db,
+                    job=follower,
+                    result_json=dict(group.result_json),
+                    model_name=group.model_name,
+                    create_draft=bool((follower.payload_json or {}).get("create_action_draft", False)),
+                )
+                if analysis is not None:
+                    db.query(SingleflightGroup).filter(SingleflightGroup.id == group.id).update(
+                        {SingleflightGroup.saved_llm_calls: SingleflightGroup.saved_llm_calls + 1},
+                        synchronize_session=False,
+                    )
+                    db.commit()
+
+        if not expired_jobs:
+            return ReapReport(requeued=requeued, moved_to_dlq=moved_to_dlq, released_followers=released_followers)
 
         for job in expired_jobs:
             stale_worker = job.worker_id

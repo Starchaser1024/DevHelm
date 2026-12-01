@@ -32,6 +32,9 @@ def configure_sqlite_engine(target_engine: Engine) -> None:
 _engine_kwargs: dict[str, object] = {"pool_pre_ping": True}
 if settings.database_url.startswith("sqlite"):
     _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15}
+else:
+    _engine_kwargs["pool_size"] = 20
+    _engine_kwargs["max_overflow"] = 30
 
 engine = create_engine(settings.database_url, **_engine_kwargs)
 configure_sqlite_engine(engine)
