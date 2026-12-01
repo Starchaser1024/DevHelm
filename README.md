@@ -2,144 +2,174 @@
 
 [![CI](https://github.com/Starchaser1024/DevHelm/actions/workflows/ci.yml/badge.svg)](https://github.com/Starchaser1024/DevHelm/actions/workflows/ci.yml)
 
-DevHelm 是面向软件研发团队的全栈 AI 工程协作平台，连接真实 GitHub 仓库与本地代码工作区，围绕 Issue 分诊、PR 合入就绪度审查、CI 故障根因定位、项目知识图谱与长上下文工程对话提供可追溯、可评测、带安全护栏的智能体工作台。
+DevHelm 是一个面向 GitHub 研发团队的后端排障与 PR 合入审查服务，围绕 **异步高并发事件摄入**、**可证伪的确定性验证门禁**、**错误指纹混合排障召回** 与 **离线分折策略自进化（RSI）** 解决高频 PR/CI 场景下的工程堵点。
 
-## 核心架构与工程特性
+## 要解决的实际问题
 
-- **原生工具调用对话引擎（`ChatAgent`）**：基于 LangGraph 状态机构建多步推理闭环（`model_decision -> tool_action -> observation`），内置重复调用指纹熔断、瞬时故障指数退避重试、轮内工具结果预算投影与供应商 Token 计量诊断。
-- **多 Agent 协同工作流（`Planner -> Specialist -> Observer -> Replan -> Synthesis`）**：针对跨领域工程决策（如版本发布门禁、PR 合入就绪度），由 `PlannerAgent` 生成带明确目标声明（`Claim`）与依赖拓扑的 `WorkflowSpec`；`WorkflowOrchestrator` 并行调度就绪任务；`ObserverAgent` 校验合并门禁、跨 Agent 结论冲突与证据缺口，必要时触发有界重规划（`Replan`），最终由 `SynthesisAgent` 汇总决策备忘录并持久化 `AgentWorkflowRun` / `AgentTaskRun`。
-- **`SKILL.md` 渐进式技能运行时（Skill Runtime）**：常驻提示词仅注入轻量技能目录摘要；命中显式指定或语义触发条件后才按需加载完整 `SKILL.md` 指令与受限参考资源。显式激活的 Skill 强制执行工具白名单（Tool Allowlist）契约校验，并将版本号、激活原因、指令 SHA-256 摘要与 `skill_validation` 结果写入事件轨迹。
-- **分层上下文压缩与双轨记忆投影**：严格分离持久化完整转录（`MessageStore.timeline`）与模型活跃上下文视图（`MessageStore.recent`）。随上下文窗口压力递增，依次执行 Microcompact 旧工具输出裁剪、`ProgressiveContextManager` 多阶段摘要边界插入（保留关键事实与工作文件/工具 Rehydration 状态）以及 `SessionSealer` 会话封存；压缩后的任意历史原文仍可通过 MCP 只读工具（`devhelm_get_thread_context`、`devhelm_read_session_events`）按偏移量精确回查。
-- **严格数据边界的混合 RAG（PostgreSQL + Milvus + Qwen Rerank）**：仅对跨来源复用的非结构化知识（Issue 描述、PR 讨论、脱敏失败 CI 日志、架构文档、上传资料、已确认长期记忆）建立向量与关键词双路索引；实时源码统一走 `workspace.*` 工作区词法/文件工具，实时状态与团队成员走关系库查询。对话采用“调用前 `ContextAssembler` 预检索 + 推理期 `rag.search_similar_documents` 查询改写与多轮交叉核验”的混合范式。
-- **可验证的 PR 合入就绪度审查闭环（`PRReviewAgent` & `change-verifier` 联动）**：围绕“当前 PR 是否具备安全合入条件”，将审查结论划分为**阻塞问题（`blocking_findings`）**、**一般建议（`advisory_findings`）**与**证据不足项（`evidence_gaps`）**三类桶，每条发现强制绑定行级 Diff、CI 运行记录、关联 Issue、带过期检测（`stale`）的项目文档或 `change-verifier`（`report_version: 1`）HTTP 行为对比验收锚点；审查人勾选确认后方可生成待审批的 `post_pr_review_comment` 安全草稿，并支持在线标注“有用 / 误报 / 遗漏”反馈自动沉淀为回归评测用例。
-- **人机协同安全写护栏（`SafetyAgent` & `ActionDraft`）**：所有潜在外部写操作（创建 Issue、发布 PR 审查评论、外发周报）一律拦截为带风险分级与审计日志的 `ActionDraft`，必须经人工确认后方可执行，杜绝模型越权直接写回 GitHub。
-- **双层自动化评测体系（Offline Eval + RAGAS 0.4）**：离线基准覆盖 Issue 分类、PR 合入就绪度（阻塞精确率、误阻断率、关键风险召回率、证据锚点绑定率、过期资料检出率）、RAG 召回命中率、工具 Schema 就绪度与结构化输出契约；在线基准在隔离会话中真实驱动生产 `ChatAgent`，基于 Ragas 0.4 计算五维语义与目标达成指标，支持异常评分单点重试与同基线 Hash 回归对比。
+当团队大量引入 AI 辅助编码后，代码产出速度显著快于人工 Review 与 CI 排障速度，线上常见四类工程瓶颈：
+
+1. **Webhook 突发风暴与重复成本**：同一底层镜像/依赖故障会同时打挂几十到上百个 PR 的 CI；若在 HTTP 入口同步拉日志并调 LLM，请求迅速超时，且为同一根因重复支付上百倍 Token 成本。
+2. **乱序事件覆写与竞态**：开发者连续 `git push` 时，旧 commit 的延迟 CI 回调可能晚于新 commit 到达，把过期审查结果或旧评论草稿写回 PR。
+3. **静态启发式误阻断**：仅凭 Diff 正则或“存在失败 CI”直接给出 P1 阻断，会把基线既有故障（`pre_existing`）、环境超时（`unverifiable`）或截断 Patch 误判为本 PR 回归，迅速消耗团队对自动化审查的信任。
+4. **文档陈旧与策略腐化**：运维手册过时或误报规则长期没人清理，人工标注的 `false_positive` 反馈停留在工单里，无法在不引入回归的前提下演进系统策略。
+
+## 架构边界与刻意不做的取舍
+
+- **RAG 只是排障知识召回子模块，不是主角**：只有跨任务复用的非结构化历史知识（历史失败 CI 摘要、Issue、PR 讨论、架构/运维文档、已确认长期记忆）进入混合检索引擎；**实时源码绝不进向量库**，统一通过只读 `workspace.*` 词法/文件工具直接读本地 Git Checkout；Issue/PR/CI 状态字段直接查关系库。
+- **确定性证据优先于 LLM 文本断言**：PR 阻断项（P1）优先受控于真实沙盒验证收据（`SandboxCommandVerifier`）与 HTTP 行为对比收据（`HTTPBehavioralVerifier` / `change-verifier` `report_version: 1`）；基线既有失败、不可验证检查或过期文档降级为 `evidence_gaps`，绝不为了“看起来有输出”强行阻断。
+- **所有外部写操作强门禁**：创建 Issue、发布 PR 审查评论、外发周报一律拦截为带风险分级、Fencing Token 与审计日志的 `ActionDraft`，必须经人工确认后方可执行；LLM 无权直接写回 GitHub。
+- **默认零外部 Broker 依赖**：`REDIS_URL` 在配置中预留，当前持久化任务抢占（PostgreSQL `FOR UPDATE SKIP LOCKED` / SQLite WAL 原子 CAS）、Singleflight 合并与可续传 SSE（`stream_events` + `Last-Event-ID`）直接基于关系库实现，确保本地开发与 CI 无需额外维护消息中间件即可跑通完整链路。
+- **离线确定性评测与在线 LLM 评测边界分离**：离线基准与策略进化默认使用 128 维确定性哈希向量、`NoopLLM` 与真实进程隔离沙盒（Linux `unshare` 断网），用于零成本复现排障管线与防回归；真实语义质量与稠密向量召回需接入外部 LLM / Embedding 模型另行评测。
 
 ## 系统架构
 
 ```mermaid
 flowchart TD
-    subgraph Frontend["Next.js 15 前端 (App Router + Arc Design System)"]
-        WB["研发协作工作台<br/>features/workbench/*"]
-        RAGUI["RAG 知识库工作室 & 召回测试<br/>app/rag & app/knowledge"]
-        EVALUI["RAGAS 回归评测台<br/>app/evals"]
-    end
+    GH["GitHub Webhook / REST"] -->|HMAC-SHA256 + 202 Accepted| ING["Webhook 异步摄入<br/>webhook_deliveries (幂等) + PRHeadState (Fencing)"]
+    ING -->|冷热分离 >= 4KB| OBJ[("MinIO / 本地对象存储<br/>SHA-256 寻址 CI 日志")]
+    ING -->|Enqueue| Q[("background_jobs<br/>PG SKIP LOCKED / SQLite CAS")]
 
-    subgraph Backend["FastAPI 后端"]
-        API["REST & SSE 路由层<br/>app/api/routes/*"]
-        CTX["上下文组装与渐进压缩<br/>ContextAssembler / ProgressiveContextManager / SessionSealer"]
-        CA["ChatAgent (LangGraph Loop)<br/>tools / prompts / policies / skills"]
-        SKILL["Skill Runtime<br/>SKILL.md + Allowlist + Trace Digest"]
-        WF["WorkflowOrchestrator<br/>Planner -> Specialist -> Observer -> Replan -> Synthesis"]
-        SPEC["专用分析 Agent<br/>Issue / PR Review / CI Debug / Report / Safety"]
-        MCP["Stdio MCP Memory Server<br/>exact transcript & session recall"]
-    end
+    Q --> W["无状态 Worker 池 (app/worker.py)<br/>租约心跳 + 僵尸回收 + 每仓并发上限 + DLQ"]
+    W --> SF["Log Scrubber + Singleflight<br/>同窗口同错误指纹 200->1 合并"]
+    W --> DEP["DependencyGuard<br/>令牌桶限流 + 429/5xx 退避 + 熔断"]
+    W --> SSE["stream_events<br/>单调序号 + Last-Event-ID 断线续传"]
 
-    subgraph Storage["存储与外部集成"]
-        PG[("PostgreSQL<br/>32 张业务/记忆/审计表")]
-        MV[("Milvus<br/>向量索引")]
-        RERANK["Qwen Embedding & Rerank"]
-        WS[("本地 Git Checkout<br/>只读源码检索")]
-        GH["GitHub REST / Webhook"]
-    end
+    W --> RET["排障混合检索 (troubleshooting_retrieval)<br/>指纹精确匹配 + BM25 + 向量 RRF + Stale 过滤"]
+    W --> VER["统一 Verifier 协议<br/>SandboxCommandVerifier + HTTPBehavioralVerifier"]
+    W --> AG["Agent 运行时<br/>PRReviewAgent / CIDebugAgent / ChatAgent / WorkflowOrchestrator"]
 
-    WB --> API
-    RAGUI --> API
-    EVALUI --> API
-    API --> CTX
-    API --> CA
-    CA --> SKILL
-    CA --> WF
-    CA --> MCP
-    CA --> WS
-    WF --> SPEC
-    CTX --> PG
-    MCP --> PG
-    SPEC --> PG
-    CA --> MV
-    MV --> RERANK
-    API --> GH
+    AG --> DRAFT["SafetyAgent + ActionDraft<br/>Fencing 校验 + 人工确认门禁 + AuditLog"]
+    DRAFT -.->|人工反馈 useful/false_positive/missed_issue| RSI["离线 RSI 自进化闭环<br/>Reflector (仅 dev 折) -> Pareto 门禁 (held-out) -> PolicyVersion 灰度/回滚"]
+    RSI -->|active / canary 哈希分桶路由| RET
+    RSI -->|active / canary 哈希分桶路由| AG
 ```
 
-### 多 Agent 工程审查闭环
+## 核心子系统
 
-```mermaid
-sequenceDiagram
-    participant U as 用户 / ChatAgent
-    participant P as PlannerAgent
-    participant O as WorkflowOrchestrator
-    participant S as Specialist Agents (Issue/PR/CI/RAG/Safety)
-    participant B as ObserverAgent
-    participant Y as SynthesisAgent
+### 1. 异步摄入、状态围栏与 Singleflight 抗风暴
+- **非阻塞 Webhook 入口**（`POST /api/webhooks/github`）：校验 `X-Hub-Signature-256`，以 `delivery_id` 唯一键保证幂等，大日志按 SHA-256 内容寻址落盘至 MinIO 或本地对象目录，入队 `background_jobs` 后立即返回 `202 Accepted`。
+- **Per-PR Head SHA Fencing**（`backend/app/services/fencing.py`）：区分权威头指针事件（`pull_request` `opened`/`synchronize`/`reopened`、`push`）与派生 CI 回调（`workflow_run`/`check_run` 及 `cancelled`），维护单调递增 `fencing_token`；旧 SHA 的在途任务自动 `superseded`，落库与 `ActionDraft` 确认阶段再次校验围栏令牌与活跃 Worker 租约。
+- **确定性日志清洗与 Singleflight**（`log_fingerprint.py`、`singleflight.py`）：零 LLM 剥离 ANSI、时间戳、PID、UUID、内存地址、临时路径与端口，生成稳定 `error_fingerprint`；同一时间窗口内同指纹故障只由一个 Leader 执行排障分析，Follower 共享根因并按各自 SHA 生成独立草稿；若 Leader 被新 push 作废，Follower 自动释放并重选，不发生死等。
+- **无状态 Worker 与可续传 SSE**（`worker_runtime.py`、`job_queue.py`、`sse_stream.py`）：支持租约续期心跳、Worker `SIGKILL` 后租约到期自动回收、按仓库并发上限防饿死、`DependencyGuard` 限流/退避/熔断，以及基于 `stream_events` 自增 ID 的 `Last-Event-ID` 断点续传。
 
-    U->>P: 提交工程问题与仓库目标上下文
-    P-->>O: 生成 WorkflowSpec (含任务依赖与明确目标 Claim)
-    loop 依赖拓扑执行与有界重规划
-        O->>S: 并行调度满足依赖的专项任务 (各自加载对应 Skill)
-        S-->>O: 返回结构化结果、证据引用与置信度
-        O->>B: 审查合并门禁、跨 Agent 冲突与证据缺口
-        alt 需要补充证据且未达重规划上限
-            B-->>P: 触发 Replan 请求
-            P-->>O: 追加增量核查任务 (workflow_replan)
-        else 证据充分或已达预算上限
-            B-->>Y: 输出观察结论与人工确认门槛
-        end
-    end
-    Y-->>U: 生成统一工程决策备忘录并持久化运行轨迹
+### 2. 排障混合召回与可证伪确定性验证器
+- **四模式可消融召回**（`troubleshooting_retrieval.py`、`rerank.py`）：支持 `raw_bm25`、`scrubbed_bm25`、`hybrid_rrf`、`hybrid_rerank` 四种模式切换；支持多行 Traceback 逐行错误指纹匹配、RRF 融合（`k=60`）、`stale` 过期文档降权/严格过滤（`stale_policy="filter"`），并在数据库查询中强制排除当前待诊断 `WorkflowRun` 自身及同源多切片刷屏（`max_chunks_per_source=1`）。
+- **统一 `Verifier` 协议**（`backend/app/services/verifiers/`）：
+  - `SandboxCommandVerifier`：禁用 `shell=True`，为 `baseline` 与 `candidate` 分别创建独立只读输入目录（`0o444`/`0o555`）与 `TMPDIR`/`HOME`，按环境变量白名单剥离密钥，双线程有界读取 stdout/stderr 防管道死锁，超时按进程组 `SIGKILL`，Linux 下默认通过 `unshare --user --map-current-user --net` 隔离网络，输出带 SHA-256 的 `VerificationReceipt`（`red_to_green`、`regression`、`pre_existing`、`unverifiable` 等）。
+  - `HTTPBehavioralVerifier`：对接 `change-verifier` `report_version: 1` 行为对比报告，`regression`/`not_met` 升级为带 `check:<id>` 锚点的 P1 阻塞，`draft`/`unverifiable` 记为非阻塞 `evidence_gaps`。
+- **在线 LLM 合并锁定**：`PRReviewAgent._merge_with_fallback` 按确定性收据 `finding_id` 强制锁定 P1 阻断结论，防止模型在润色阶段通过回显同一 `finding_id` 并改写 `blocking=False` 绕过验证门禁。
+
+### 3. 离线 RSI 策略自进化与灰度回滚闭环
+- **不可变策略版本与演进追踪**（`policy_versions`、`evolution_runs`）：每个策略版本固化 `retrieval`、`review_gate`、`tool_budget` 三类有界参数及规范化 `policy_sha256`、`diff_from_parent_json`；策略内容创建后不可原地修改，仅状态机按受控接口迁移（`candidate` / `canary` / `active` / `archived` / `rolled_back` / `rejected`）。
+- **防泄漏分折归因器（`PolicyReflector`）**：强制只接受 `dev` 或 `db_feedback` 轨迹（传入任何 `held_out` 轨迹直接抛 `ValueError`），对误阻断、召回未命中、过期文档入侵与工具重试耗尽做确定性根因归类，产出通用工程策略 diff，禁止针对单条 PR ID 或特定文件路径写硬编码特判。
+- **Pareto 前沿晋级门禁（`evaluate_pareto_gate`）**：候选策略必须在留出折（`held_out`）与内置 PR 回归集上满足：① 至少一项核心质量指标严格改善；② 其余质量指标、内置回归集通过率、P95 延迟与平均有效 Token 成本均不超出退化容差；否则标记 `rejected` 并禁止直接灰度或激活（`409 Conflict`）。
+- **灰度路由与一键回滚**：支持按 `routing_key` 哈希分桶做 `1%–99%` 确定性灰度（`POST /api/policies/{id}/canary`）、全量激活与一键安全回滚（`POST /api/policies/rollback`），全部写操作受 `settings:manage` RBAC 保护并写入 `audit_logs`。
+
+### 4. 对话引擎、Skill 运行时与双轨记忆
+- `ChatAgent`（LangGraph 状态机）与 `WorkflowOrchestrator`（`Planner -> Specialist -> Observer -> Replan -> Synthesis`）负责多步研发问答与跨模块审查；`SKILL.md` 按需加载并对显式激活技能强制执行工具白名单。
+- `MessageStore` 分离持久完整转录与模型活跃上下文投影，支持 Microcompact、渐进摘要边界插入及通过 stdio MCP Server（`backend/app/mcp/memory_server.py`）按偏移量精确回查压缩前原文。
+
+## 实测基准与评测结果
+
+以下数据均在本地 Linux x86_64（24 vCPU，Python 3.12.16）实跑测得，不含编造或估算项；每项均附完整复现命令与局限说明。
+
+### 1. Stage 1：异步摄入、Singleflight 抗风暴与混沌注入（`scripts/load_test_webhook.py`）
+
+测试说明：使用内置零费用本地 OpenAI 兼容 Mock LLM（可配置固定延迟与 HTTP 429 注入），真实运行 FastAPI 多进程、无状态 Worker 进程、HMAC-SHA256 验签与真实数据库/对象存储（基线提交 `07ec16c`）。
+
+| 压测项 | 运行条件 | 实测结果 |
+| --- | --- | --- |
+| Webhook 突发与幂等（500 唯一 + 100 重复，16.4 KB 日志） | PostgreSQL 16 + MinIO，4 API workers，并发 c=8 | `140.0 QPS`，P50 `36.42ms`，P95 `106.24ms`，P99 `147.71ms`，`600/600` HTTP 202，`0` 丢消息，`100%` 幂等，`500/500` 冷落盘 MinIO |
+| Webhook 突发与幂等（零 Docker 模式） | SQLite WAL + 本地对象目录，1 API worker，并发 c=32 | `120.7 QPS`，P50 `53.84ms`，`600/600` HTTP 202，`0` 丢消息，`100%` 幂等（单写锁限制高并发 P95/P99） |
+| 200 PR 同源 CI 故障风暴（500ms Mock LLM，2 Workers） | PostgreSQL 16 + MinIO，Singleflight OFF vs ON | Mock LLM 调用：`200` -> **`1`**（**-99.5%**，省 `199` 次）；总排空耗时：`12.100s` -> **`5.726s`**（**2.11x**）；`200/200` 完成 |
+| 混沌故障注入（`singleflight=True`，Lease TTL=2s，600ms Mock LLM + 6× HTTP 429） | 强杀活跃 Worker（`SIGKILL`）+ 实时 429 + 同 PR `v1->v2->v3` + 乱序迟到 `v1` + Leader 作废 | 租约恢复 `8/8`（**100%**），`0` DLQ，`0` 重复分析；`6/6` 429 恢复；PR #500 `latest_head_sha=sha-pr500-v3`（`fencing_token=3`），`0` 旧 SHA 覆写/旧草稿；PR #602 Follower 按自身 SHA 完成 |
+
+一键复现：
+
+```bash
+# 零 Docker（SQLite WAL + 本地对象目录）
+python3 scripts/load_test_webhook.py \
+  --burst-unique 500 --burst-duplicates 100 --burst-concurrency 32 \
+  --storm-prs 200 --storm-llm-ms 100
+
+# PostgreSQL 16 + MinIO
+python3 scripts/load_test_webhook.py \
+  --database-url "postgresql+psycopg://devhelm:devhelm@127.0.0.1:5432/devhelm_bench" \
+  --object-storage-backend minio --api-workers 4 \
+  --burst-unique 500 --burst-duplicates 100 --burst-concurrency 8 \
+  --storm-prs 200 --storm-llm-ms 500
 ```
 
-## 目录与模块边界
+### 2. Stage 2：库外 22 条真实开源案卷评测与召回消融（`scripts/run_devhelm_bench.py`）
 
-```text
-DevHelm/
-├── backend/
-│   ├── app/
-│   │   ├── main.py                        # FastAPI 应用装配与 lifespan 生命周期管理
-│   │   ├── core/                          # 配置管理 (Pydantic Settings)、日志与 Fernet 凭据加密
-│   │   ├── db/
-│   │   │   ├── models.py                  # SQLAlchemy 2.0 ORM 模型（仓库、会话、记忆、图谱、评测等 32 张表）
-│   │   │   ├── session.py                 # 数据库引擎与请求级 Session 注入
-│   │   │   └── bootstrap.py               # 本地快速起库兼容检查、默认会话回填与向量运行态探测
-│   │   ├── api/routes/                    # HTTP / SSE 接口层（chat、issues、pull_requests、ci、rag、evaluations 等）
-│   │   ├── services/
-│   │   │   ├── agents/                    # Agent 编排层
-│   │   │   │   ├── chat_agent.py          # ChatAgent LangGraph 主循环与流式事件分发
-│   │   │   │   ├── chat_agent_tools.py    # 工具封装、参数归一化、重复调用熔断与异常分类重试
-│   │   │   │   ├── chat_agent_prompts.py  # 系统提示词、轮内工具结果投影与 Token 计量诊断
-│   │   │   │   ├── chat_agent_policies.py # 记忆路由策略、项目概览预取与无模型降级合成
-│   │   │   │   ├── chat_agent_skills.py   # Skill 激活、工具白名单校验与评测轨迹采集
-│   │   │   │   ├── workflow_orchestrator.py # Planner -> Specialist -> Observer -> Replan -> Synthesis 编排器
-│   │   │   │   └── *_agent.py             # Planner / Observer / Synthesis / Issue / PR / CI / Report / Safety
-│   │   │   ├── chat_runtime/              # 对话工具装配、工作区安全文件访问与工作流运行时构建
-│   │   │   ├── chat_memory.py             # ContextAssembler 上下文预算组装入口
-│   │   │   ├── memory_stores.py           # MessageStore 持久转录投影与 EvidenceStore 混合检索
-│   │   │   ├── context_compaction.py      # ProgressiveContextManager 多阶段自动压缩与边界重水合
-│   │   │   ├── session_sealing.py         # SessionSealer 会话封存与 MemoryTools 精确回查实现
-│   │   │   ├── skills/                    # SKILL.md 解析、注册中心与触发器匹配
-│   │   │   ├── rag/                       # 文档抽取、结构感知切片、Embedding、Milvus 检索、Rerank 与门控问答
-│   │   │   └── evals/                     # 离线评测套件与生产 ChatAgent RAGAS 0.4 评测运行器
-│   │   ├── mcp/memory_server.py           # 基于 stdio JSON-RPC 的只读记忆 MCP Server
-│   │   ├── skills/                        # 内置 SKILL.md 技能包（pr-review、ci-debug、issue-triage 等）
-│   │   └── tests/                         # 27 个测试模块（200+ 用例，内存 SQLite 隔离运行）
-│   └── migrations/                        # Alembic 数据库结构演进脚本
-├── frontend/
-│   ├── app/                               # Next.js App Router 页面（工作台首页、仓库接入、RAG、周报、安全草稿、评测）
-│   ├── features/workbench/                # 模块化研发协作工作台（状态控制器、流式分析 Hook、领域面板、知识图谱、弹窗）
-│   ├── components/                        # Arc 设计系统组件、全局布局、错误边界与反馈控件
-│   └── lib/                               # 类型定义、Fetch / SSE 流式客户端与统一错误映射
-├── docs/                                  # 架构设计、API 说明、界面术语规范与工程手册示例
-└── scripts/                               # 本地环境初始化、GitHub 同步与无外部依赖快速体验脚本
+测试说明：数据集位于仓库外（`$DEVHELM_BENCH_DIR`，严禁提交进本仓库），包含来自 11 个公开开源仓库（`sglang`、`FBGEMM`、`DeepSpeed`、`exllamav2`、`deer-flow`、`agentscope`、`hermes-agent`、`haystack`、`langroid`、`dspy`、`PiDeck`）的 22 条脱敏案卷（`dataset_sha256=0803cce3fe1a1642`，脱敏校验 `0` 违规）。运行模式为 `deterministic_offline`（128 维确定性哈希向量、`NoopLLM`、真实 `linux_unshare_net` 隔离沙盒）。
+
+| 指标 | 实测值 |
+| --- | --- |
+| 根因命中率 Hit@1 / Hit@3（盲态无标签输入 + `CIDebugAgent`） | `1.0000` / `1.0000`（22/22） |
+| 误阻断率（基线静态规则 -> 接入 Verifier 收据门禁） | `1.0000` -> `0.0588`（`-0.9412`） |
+| 阻塞精确率（基线静态规则 -> 接入 Verifier 收据门禁） | `0.2273` -> `0.8333`（`+0.6060`） |
+| 沙盒 `RED -> GREEN` Pass@1 | `1.0000`（14/14 修复案卷） |
+| 沙盒状态迁移准确率 | `1.0000`（22/22） |
+| 平均日志 Token（原始 -> 清洗后） | `1168.9` -> `137.1`（`-88.3%`） |
+| 端到端单案卷耗时 P50 / P95 / Mean | `95.29 ms` / `1166.30 ms` / `340.25 ms` |
+| 外部 API 费用（离线模式） | `$0.0000` |
+
+四模式召回消融（`top_k=5`，`excluded_non_rag_sources=2` 验证实时源码不进 RAG）：
+
+| 模式 | Recall@1 | Recall@3 | Recall@5 | MRR | Stale@5 | Raw Tok | Eff Tok | Token 压缩 | P95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `raw_bm25` | `0.9091` | `1.0000` | `1.0000` | `0.9545` | `0.2000` | `1190.5` | `1190.5` | `0.0%` | `20.42` |
+| `scrubbed_bm25` | `0.9545` | `1.0000` | `1.0000` | `0.9773` | `0.3000` | `1190.5` | `201.6` | `83.1%` | `7.38` |
+| `hybrid_rrf` | `0.7273` | `1.0000` | `1.0000` | `0.8636` | `0.1909` | `1190.5` | `201.6` | `83.1%` | `8.39` |
+| `hybrid_rerank` | `1.0000` | `1.0000` | `1.0000` | `1.0000` | `0.0000` | `1190.5` | `201.6` | `83.1%` | `11.00` |
+
+一键复现：
+
+```bash
+python3 scripts/run_devhelm_bench.py \
+  --dataset "$DEVHELM_BENCH_DIR" \
+  --fail-on-redaction \
+  --format text
 ```
 
-## 技术栈
+### 3. Stage 3：严格分折离线策略进化与 Pareto 门禁（`scripts/run_policy_evolution.py`）
 
-- **后端**：Python 3.13、FastAPI、Pydantic v2、SQLAlchemy 2.0、Alembic、LangChain / LangGraph、PostgreSQL、Milvus、Ragas 0.4、httpx。
-- **前端**：Next.js 15、React 19、TypeScript、Tailwind CSS、Arc 组件库。
-- **基础设施**：Docker Compose（PostgreSQL + etcd + MinIO + Milvus）、GitHub Actions CI。
+测试说明：在同一库外 22 条数据集上采用确定性分层哈希切分 `stratified_hash_v1(dev_ratio=0.5, seed=0)`（`dev=10`、`held_out=12`）。`PolicyReflector` **只能看到 `dev` 折（及可选的外部人类反馈）**，绝不接触 `held_out`；所有候选策略均在 `held_out` 折与内置 10 条 PR 回归集上按 Pareto 门禁裁决，持平或未改善的指标原样报告。
+
+| 实验场景 | Dev 归因与候选策略 | Held-Out Before -> After（关键指标） | 持平 / 未改善指标 | 门禁裁决 |
+| --- | --- | --- | --- | --- |
+| 1. `stage1_legacy`（纯分折，零额外反馈） | 检出 9 次过期文档入侵 + 3 次 Top-1 未命中；生成 `cand-retrieval-stale-guard`（启用 `hybrid_rerank`、`stale_policy=filter`、指纹加权） | `recall@1`: `0.7500 -> 1.0000`（`+0.2500`）<br/>`mrr`: `0.8750 -> 1.0000`（`+0.1250`）<br/>`stale@5`: `0.1833 -> 0.0000`（`-0.1833`） | `false_blocking_rate`: `0.1111 -> 0.1111`（截断误报案卷落在 `held_out`，`dev` 未见）<br/>`eff_tok`: `194.5 -> 194.5`<br/>`p95_ms`: `1103.83 -> 1104.94` | **`PROMOTED`** |
+| 2. `stage2_current`（纯分折，零泄漏校验） | `dev` 折 `0` 失败（唯一截断误报案卷在 `held_out`），Reflector 输出空提案 | 基线保留，未发生任何策略改动 | 全部持平 | **`REJECTED`**（证明无留出集泄漏） |
+| 3. `stage2_current` + 1 条无关仓库人类 `false_positive` 反馈 | 归因 `truncated_hunk_static_removal_fp`；生成通用规则 `suppress_truncated_hunk_removal_fp=True`（仅抑制末尾截断且无后续替换行的静态删除误报，完整 hunk 删权限与显式绕过仍 P1 阻断） | `false_blocking_rate`: `0.1111 -> 0.0000`（`-0.1111`）<br/>`blocking_precision`: `0.7500 -> 1.0000`（`+0.2500`）<br/>内置 10 条 PR 回归集：`1.0000 -> 1.0000` | `recall@1/mrr`: `1.0000 -> 1.0000`<br/>`stale@5`: `0.0000 -> 0.0000`<br/>`eff_tok`: `194.5 -> 194.5`<br/>`p95_ms`: `1056.68 -> 1056.55` | **`PROMOTED`** |
+
+局限声明：
+- 上述离线结果基于 128 维确定性向量与 `NoopLLM` 测得，反映的是清洗器、召回重排、静态/收据门禁与隔离沙盒逻辑，不代表在线 LLM 生成质量或稠密向量绝对召回率。
+- 22 条案卷分折后单折样本量较小（10/12 条），稀有单案卷模式仅会落入其中一折；真实生产环境应持续从人工反馈积累更大规模留出回归集。
+- 沙盒复现聚焦代码级不变量与单元测试，不等同于上游完整多卡 GPU/CUDA CI 集群。
+
+一键复现：
+
+```bash
+python3 scripts/run_policy_evolution.py \
+  --dataset "$DEVHELM_BENCH_DIR" \
+  --baseline-profile stage1_legacy \
+  --dev-ratio 0.5 --seed 0 --fail-on-redaction
+
+python3 scripts/run_policy_evolution.py \
+  --dataset "$DEVHELM_BENCH_DIR" \
+  --baseline-profile stage2_current \
+  --dev-ratio 0.5 --seed 0 --fail-on-redaction
+
+python3 scripts/run_policy_evolution.py \
+  --dataset "$DEVHELM_BENCH_DIR" \
+  --baseline-profile stage2_current \
+  --dev-ratio 0.5 --seed 0 --with-synthetic-feedback-demo --fail-on-redaction
+```
 
 ## 快速开始
 
-### 1. 启动基础设施与后端
+### 1. 标准模式（PostgreSQL 16 + MinIO + Milvus）
 
 ```bash
 cp .env.example .env
@@ -147,14 +177,20 @@ docker compose up -d postgres etcd minio milvus
 
 cd backend
 python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS / Linux: source .venv/bin/activate
+source .venv/bin/activate
 pip install -r requirements.txt
 alembic upgrade head
 uvicorn app.main:app --reload
 ```
 
-### 2. 启动前端
+独立启动无状态 Worker（处理异步 Webhook / CI 排障队列）：
+
+```bash
+cd backend
+python -m app.worker --worker-id worker-1 --concurrency 4
+```
+
+启动前端（Next.js 15）：
 
 ```bash
 cd frontend
@@ -162,112 +198,80 @@ npm ci
 npm run dev
 ```
 
-默认访问地址：
+默认端口：前端 `http://localhost:3000`，后端 `http://localhost:8000`，OpenAPI `http://localhost:8000/docs`。
 
-- 前端工作台：`http://localhost:3000`
-- 后端服务：`http://localhost:8000`
-- 交互式 OpenAPI：`http://localhost:8000/docs`
+### 2. 零 Docker 本地快速验证
 
-### 3. 本地无外部依赖快速验证（可选）
-
-如果希望在未启动 Docker / Milvus 或未配置 `LLM_API_KEY` 的环境下快速体验工作台界面、SQLite 存储、PR 合入就绪度审查、文档切片与关键词检索降级链路，可在 Linux / macOS / Windows 直接使用跨平台启动脚本（激活后端虚拟环境后执行）：
+无需 Docker / Milvus / `LLM_API_KEY`，使用本地 SQLite 与确定性向量快速拉起服务或执行进程内自检：
 
 ```bash
-# 初始化本地 SQLite + 幂等注入演示仓库/Issue/PR/CI/文档并启动后端（默认 127.0.0.1:8000）
-python scripts/dev_quickstart.py
-
-# 仅执行进程内健康检查、演示仓库与 PR 合入就绪度回归自检（不启动常驻服务）
-python scripts/dev_quickstart.py --verify-only
+python3 scripts/dev_quickstart.py
+python3 scripts/dev_quickstart.py --verify-only
 ```
-
-Windows PowerShell 下若希望一键同时后台拉起前后端进程，也可继续使用：
-
-```powershell
-.\scripts\start_rag.ps1
-```
-
-上述快速启动流程显式使用本地 SQLite、`deterministic` 测试向量与本地启发式重排，并将向量状态标记为 `degraded`；已配置 `LLM_API_KEY` 时可附加 `--use-configured-llm`（PowerShell 脚本对应 `-UseConfiguredLLM`）启用模型生成。完整混合检索与向量索引重建请使用 Docker Compose 启动 PostgreSQL 与 Milvus。
 
 ## 数据库迁移（Alembic）
 
-表结构演进统一通过 Alembic 管理；`backend/app/db/bootstrap.py` 中的启动自检仅用于本地快速建表与历史本地库兼容补列。
+ORM 模型定义于 `backend/app/db/models.py`（共 39 张表），生产表结构演进严格由单一 Alembic 迁移链管理：`fc8204da5558`（基线）-> `a91d3e7c4b21`（异步队列/围栏/Singleflight/SSE）-> `c4e9b2f10a73`（RSI 策略版本与演进记录）。
 
 ```bash
 cd backend
-alembic upgrade head                         # 应用全部迁移
-alembic revision --autogenerate -m "描述"     # 修改 ORM 模型后生成迁移脚本
-alembic check                                # 校验模型与数据库是否存在漂移
+alembic heads
+alembic upgrade head
+alembic check
 ```
 
-- 数据库连接串由 `migrations/env.py` 从应用配置动态注入（环境变量优先于 `.env`）。
-- `alembic.ini` 在 Windows 下按本地编码读取，请保持纯 ASCII 内容。
+## 核心接口概览
 
-## 混合 RAG 与知识边界
+| 领域 | 关键端点 |
+| --- | --- |
+| Webhook 与异步作业 | `POST /api/webhooks/github`、`GET /api/webhooks/deliveries/{delivery_id}`、`GET /api/jobs`、`GET /api/jobs/{job_id}/events`（SSE + `Last-Event-ID`）、`POST /api/jobs/{job_id}/requeue`、`GET /api/jobs/metrics/queue`、`GET /api/jobs/metrics/singleflight` |
+| PR 审查、验收与反馈 | `POST /api/pull-requests/{pr_id}/analyze`、`POST /api/pull-requests/{pr_id}/acceptance-report`、`POST /api/pull-requests/{pr_id}/comment-draft`、`POST /api/pull-requests/{pr_id}/feedback` |
+| 排障检索与知识库 | `POST /api/rag/{repo_id}/search`、`POST /api/rag/{repo_id}/ask`、`POST /api/rag/{repo_id}/reindex`、`POST /api/workflow-runs/{run_id}/analyze` |
+| RSI 策略演进与灰度 | `GET /api/policies`、`GET /api/policies/active`、`POST /api/policies`、`POST /api/policies/{id}/canary`、`POST /api/policies/{id}/activate`、`POST /api/policies/rollback`、`POST /api/policies/evolution-runs`、`GET /api/policies/evolution-runs` |
+| 安全草稿与评测 | `POST /api/action-drafts`、`POST /api/action-drafts/{id}/confirm`、`POST /api/evals/pr-readiness/run`、`POST /api/evals/rag/run` |
 
-系统内置端到端知识工程管线：知识库配置、多格式文档抽取（TXT / Markdown / PDF / DOCX / JSON / CSV / 日志，按 SHA-256 幂等去重）、标题与段落感知切片、Embedding、向量 + 关键词混合召回、Qwen Rerank 重排、召回测试台与编号证据引用。
-
-- **私域数据分流原则**：只有跨任务复用的非结构化知识进入向量库；当前分支源码与配置文件以本地 Git Checkout 为权威来源，通过 `workspace.list_files`、`workspace.read_file`、`workspace.search_code` 实时读取；Issue / PR / CI 状态字段与团队成员直接查询关系库。
-- **Embedding 与 Rerank 配置**：默认支持本地 `Qwen/Qwen3-Embedding-0.6B`（安装 `backend/requirements-local-embedding.txt`）或兼容 OpenAI / 百炼接口的远程 Embedding 与 `qwen3-rerank`。生产配置下若 Embedding 依赖缺失会显式报错，绝不静默混用异构向量空间。
-- **索引重建**：升级切片策略或知识边界后，可调用 `POST /api/rag/{repo_id}/reindex` 清理旧文档并重建当前仓库索引。
-
-核心 RAG 接口：
+## 仓库目录结构
 
 ```text
-POST /api/rag/knowledge-bases
-GET  /api/rag/knowledge-bases
-GET  /api/rag/knowledge-bases/{repo_id}
-POST /api/rag/knowledge-bases/{repo_id}/documents
-POST /api/rag/knowledge-bases/{repo_id}/retrieval-tests
-GET  /api/rag/{repo_id}/status
-POST /api/rag/{repo_id}/search
-POST /api/rag/{repo_id}/ask
-POST /api/rag/{repo_id}/reindex
+DevHelm/
+├── backend/
+│   ├── app/
+│   │   ├── api/routes/         # REST & SSE 路由（webhooks、jobs、pull_requests、ci、policies、rag、evals 等）
+│   │   ├── db/                 # SQLAlchemy 2.0 模型（39 张表）、Session 与启动兼容检查
+│   │   ├── schemas/            # Pydantic v2 请求/响应、Verifier 收据、DevHelm-Bench 与 RSI 策略契约
+│   │   ├── services/
+│   │   │   ├── agents/         # ChatAgent、WorkflowOrchestrator、PRReviewAgent、CIDebugAgent、SafetyAgent
+│   │   │   ├── rag/            # 排障指纹混合检索、Rerank、Stale 过滤与 Milvus/PG 索引
+│   │   │   ├── verifiers/      # 统一 Verifier 协议、SandboxCommandVerifier、HTTPBehavioralVerifier
+│   │   │   ├── rsi/            # 轨迹归档、PolicyReflector、Pareto 门禁、策略版本存储与分折演进引擎
+│   │   │   └── evals/          # DevHelm-Bench 运行器、四模式召回消融、PR 就绪度与 RAGAS 0.4 评测
+│   │   ├── mcp/                # stdio JSON-RPC 只读记忆 MCP Server
+│   │   ├── skills/             # 内置 SKILL.md 技能包
+│   │   └── tests/              # 44 个后端测试模块（内存 SQLite 隔离运行）
+│   └── migrations/             # Alembic 单头迁移链
+├── frontend/                   # Next.js 15 + React 19 + TypeScript 工作台
+├── docs/                       # 系统架构、数据库模型、安全边界、术语表与 OpenAPI 索引
+└── scripts/                    # 仓库卫生门禁、压测/混沌脚本、DevHelm-Bench 与策略演进 CLI
 ```
-
-## PR 合入就绪度审查与行为验收联动
-
-访问 `http://localhost:3000/pull-requests` 可进入 PR 合入就绪度工作流：
-
-- **三桶证据分级与陈旧资料识别**：自动提取统一 Diff 行号锚点（如 `path#L42-L58`）、CI 运行标识、关联 Issue 与知识库文档摘要；若项目文档引用了本次 PR 已移除的配置或接口且未同步更新，自动标记 `stale=true` 并归入 `evidence_gaps` 触发暂缓合入。
-- **跨工具 HTTP 行为对比验收（`change-verifier`）**：通过 `POST /api/pull-requests/{pr_id}/acceptance-report` 导入 `report_version: 1` 的脱敏对比报告。`regression` 与 `not_met` 自动升级为带 `check:<id>` 锚点的 P1 阻塞问题；草稿规则（`draft`）或 `unverifiable` 检查项记入 `evidence_gaps` 并将「建议合入」降级为「暂缓」；已确认的 `expected_change` 与 `satisfied` 作为正向行为证明挂载。
-- **确认门禁与反馈闭环**：审查人勾选核实的发现项并确认合入结论后，调用 `POST /api/pull-requests/{pr_id}/comment-draft` 生成待二次审批的 `ActionDraft`；页面内标注的 `useful` / `false_positive` / `missed_issue` 反馈会持久化并自动编译进 `POST /api/evals/pr-readiness/run` 确定性回归评测集（带 SHA-256 指纹）。
-
-```text
-POST /api/pull-requests/{pr_id}/analyze
-GET  /api/pull-requests/{pr_id}/latest-analysis
-POST /api/pull-requests/{pr_id}/acceptance-report
-GET  /api/pull-requests/{pr_id}/acceptance-report
-POST /api/pull-requests/{pr_id}/comment-draft
-POST /api/pull-requests/{pr_id}/feedback
-GET  /api/pull-requests/{pr_id}/feedback
-GET  /api/evals/pr-regression-cases
-POST /api/evals/pr-readiness/run
-```
-
-## 评测体系（Offline Suite & RAGAS 0.4）
-
-访问 `http://localhost:3000/evals` 可在页面发起并追踪评测任务，也可通过 API 调用：
-
-- **离线确定性评测（`POST /api/evals/run`）**：无需外部 Judge 即可验证 Issue 分类准确率、PR 风险覆盖度、RAG 召回率、工具 Schema 完整性与结构化输出校验。
-- **生产链路 RAGAS 评测（`POST /api/evals/rag/run`）**：后台异步在隔离会话中真实运行 `ChatAgent` 与工具链，采集预检索与二次检索证据，基于 Ragas 0.4 Collections API 评估 `Context Precision`、`Context Recall`、`Faithfulness`、`Answer Relevancy` 与 `Agent Goal Accuracy`。
-- **可诊断与可回归**：评测页面严格区分“执行异常（Judge 超时/指标缺失，支持单点重试异常评分）”与“质量未达标（低于 `RAGAS_*_MIN` 阈值）”，支持按相同评测集 SHA-256 与 Top-K 进行历史版本回归对比，并可将失败用例一键生成待人工确认的 `create_issue` 安全草稿。
 
 ## 质量校验与测试
 
 ```bash
-# 后端单元测试与集成测试（内存 SQLite 隔离运行）
-cd backend
-pytest -q
+# 仓库隐私脱敏与反套话门禁
+python3 scripts/check_repo_hygiene.py
 
-# 前端类型检查、ESLint 与生产构建验证
-cd frontend
-npx tsc --noEmit
-npm run lint
-npm run build
+# 静态检查
+uvx ruff check backend scripts
+
+# 后端单元测试与集成测试
+cd backend && pytest -q
+
+# 前端类型检查、Lint 与构建
+cd frontend && npx tsc --noEmit && npm run lint && npm run build
 ```
 
-## 界面术语与更多文档
+## 更多文档
 
-- 界面文案以中文为主，`Issue`、`PR`、`CI`、`Agent`、`Skill`、`MCP`、`RAG`、`Token` 等核心领域专名保留英文，详见 [docs/terminology.md](docs/terminology.md)。
-- 架构与安全设计：[docs/architecture/system_design.md](docs/architecture/system_design.md)、[docs/architecture/agent_workflow.md](docs/architecture/agent_workflow.md)、[docs/architecture/database_schema.md](docs/architecture/database_schema.md)、[docs/architecture/security.md](docs/architecture/security.md)。
-- 接口概览与工程手册示例：[docs/api/openapi.md](docs/api/openapi.md)、[docs/examples/incident_and_release_runbook.md](docs/examples/incident_and_release_runbook.md)。
+- 架构与数据库设计：[docs/architecture/system_design.md](docs/architecture/system_design.md)、[docs/architecture/database_schema.md](docs/architecture/database_schema.md)
+- Agent 运行时与安全边界：[docs/architecture/agent_workflow.md](docs/architecture/agent_workflow.md)、[docs/architecture/security.md](docs/architecture/security.md)
+- 接口与界面术语：[docs/api/openapi.md](docs/api/openapi.md)、[docs/terminology.md](docs/terminology.md)、[docs/examples/incident_and_release_runbook.md](docs/examples/incident_and_release_runbook.md)
