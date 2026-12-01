@@ -9,10 +9,15 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.config import settings
-from app.db.models import Base, PRFile, PullRequest, Repository
+from app.db.models import AuditLog, Base, PRFile, PullRequest, Repository
 from app.db.session import get_db
 from app.main import create_app
-from app.schemas.policy_evolution import PolicyConfig, ReviewGatePolicyConfig
+from app.schemas.policy_evolution import PolicyConfig, ReviewGatePolicyConfig, ToolRoutingBudgetPolicyConfig
+from app.services.agents.chat_agent import ChatAgent
+from app.services.agents.workflow_orchestrator import WorkflowOrchestrator
+from app.services.chat_runtime.conversation_tools import _build_conversation_tools
+from app.services.chat_runtime.workflow_runtime import _build_engineering_workflow_runtime
+from app.services.chat_runtime.workspace_tools import _client_context
 from app.services.llm.client import LLMClient
 from app.services.rag.vector_store import reset_milvus_store_cache
 
@@ -364,3 +369,265 @@ def test_rejected_policy_from_evolution_run_cannot_be_canaried_or_activated(poli
         == 409
     )
     assert client.post(f"/api/policies/{rejected_id}/activate", json={}, headers=owner_headers).status_code == 409
+
+
+def test_canary_emergency_abort_no_candidate_hijack_and_strict_rollback_targets(policy_env) -> None:
+    client, db = policy_env
+    owner_headers = {"X-DevHelm-Role": "owner", "X-DevHelm-User": "owner-sm"}
+    viewer_headers = {"X-DevHelm-Role": "viewer", "X-DevHelm-User": "viewer-sm"}
+
+    # 1. Fresh repo: create candidate v1 then canary(50%) must bootstrap a separate ACTIVE baseline,
+    # never hijacking v1 into 0% dead canary.
+    repo = _create_repo(db, "example/canary-safety")
+    cand_cfg = PolicyConfig(review_gate=ReviewGatePolicyConfig(suppress_truncated_hunk_removal_fp=True))
+    r_cand = client.post(
+        "/api/policies",
+        json={"repo_id": str(repo.id), "policy": cand_cfg.canonical_dict(), "notes": "first candidate"},
+        headers=owner_headers,
+    )
+    assert r_cand.status_code == 201
+    cand_id = r_cand.json()["id"]
+
+    r_can = client.post(
+        f"/api/policies/{cand_id}/canary",
+        json={"traffic_percentage": 50},
+        headers=owner_headers,
+    )
+    assert r_can.status_code == 200
+    assert r_can.json()["status"] == "canary"
+
+    active_info = client.get(
+        "/api/policies/active",
+        params={"repo_id": str(repo.id)},
+        headers=viewer_headers,
+    ).json()
+    assert active_info["active_policy"] is not None
+    assert active_info["active_policy"]["id"] != cand_id
+    assert active_info["canary_policy"]["id"] == cand_id
+    baseline_id = active_info["active_policy"]["id"]
+
+    sources = {
+        client.get(
+            "/api/policies/active",
+            params={"repo_id": str(repo.id), "routing_key": f"pr:{i}"},
+            headers=viewer_headers,
+        ).json()["resolved_source"]
+        for i in range(40)
+    }
+    assert sources == {"active", "canary"}
+
+    # 2. Emergency canary abort via POST /api/policies/rollback (no target) halts canary and keeps baseline ACTIVE.
+    r_abort = client.post(
+        "/api/policies/rollback",
+        json={"repo_id": str(repo.id), "reason": "canary regression"},
+        headers=owner_headers,
+    )
+    assert r_abort.status_code == 200
+    assert r_abort.json()["id"] == baseline_id
+    assert r_abort.json()["status"] == "active"
+    assert client.get(f"/api/policies/{cand_id}", headers=viewer_headers).json()["status"] == "rolled_back"
+    assert (
+        client.get("/api/policies/active", params={"repo_id": str(repo.id)}, headers=viewer_headers).json()[
+            "canary_policy"
+        ]
+        is None
+    )
+
+    # 3. Rollback cannot restore ROLLED_BACK or unactivated CANDIDATE versions (409 Conflict).
+    assert (
+        client.post(
+            "/api/policies/rollback",
+            json={"repo_id": str(repo.id), "target_version_id": cand_id, "reason": "illegal restore"},
+            headers=owner_headers,
+        ).status_code
+        == 409
+    )
+    r_unact = client.post(
+        "/api/policies",
+        json={"repo_id": str(repo.id), "policy": cand_cfg.canonical_dict(), "notes": "never active"},
+        headers=owner_headers,
+    )
+    unact_id = r_unact.json()["id"]
+    assert (
+        client.post(
+            "/api/policies/rollback",
+            json={"repo_id": str(repo.id), "target_version_id": unact_id, "reason": "illegal candidate"},
+            headers=owner_headers,
+        ).status_code
+        == 409
+    )
+
+    # 4. Re-activating current active baseline while another canary is running clears that canary to ARCHIVED.
+    assert (
+        client.post(f"/api/policies/{unact_id}/canary", json={"traffic_percentage": 30}, headers=owner_headers).status_code
+        == 200
+    )
+    r_react = client.post(f"/api/policies/{baseline_id}/activate", json={"note": "clear canary"}, headers=owner_headers)
+    assert r_react.status_code == 200
+    assert client.get(f"/api/policies/{unact_id}", headers=viewer_headers).json()["status"] == "archived"
+    assert (
+        client.get("/api/policies/active", params={"repo_id": str(repo.id)}, headers=viewer_headers).json()[
+            "canary_policy"
+        ]
+        is None
+    )
+
+    # 5. Global policy inheritance returns consistent scope_key and non-null active_policy for repo without override.
+    r_glob = client.post(
+        "/api/policies",
+        json={"policy": cand_cfg.canonical_dict(), "notes": "global active"},
+        headers=owner_headers,
+    )
+    glob_id = r_glob.json()["id"]
+    assert client.post(f"/api/policies/{glob_id}/activate", json={}, headers=owner_headers).status_code == 200
+    inheriting_repo = _create_repo(db, "example/inherits-global")
+    inh = client.get(
+        "/api/policies/active",
+        params={"repo_id": str(inheriting_repo.id)},
+        headers=viewer_headers,
+    ).json()
+    assert inh["scope_key"] == "global"
+    assert inh["resolved_source"] == "active"
+    assert inh["resolved_policy_id"] == glob_id
+    assert inh["active_policy"] is not None
+    assert inh["active_policy"]["id"] == glob_id
+
+    # 6. AuditLog recorded bootstrap, create, canary, activate, rollback, and denied actions.
+    assert client.post("/api/policies", json={"policy": cand_cfg.canonical_dict()}, headers=viewer_headers).status_code == 403
+    actions = {row.action for row in db.query(AuditLog).all()}
+    assert {
+        "policy.version.bootstrap",
+        "policy.version.create",
+        "policy.version.canary",
+        "policy.version.activate",
+        "policy.version.rollback",
+        "permission.denied:settings:manage",
+    } <= actions
+
+
+@pytest.mark.asyncio
+async def test_runtime_policy_wired_into_evals_chat_workflow_and_tool_budget(policy_env) -> None:
+    client, db = policy_env
+    owner_headers = {"X-DevHelm-Role": "owner", "X-DevHelm-User": "owner-wire"}
+    repo = _create_repo(db, "example/runtime-wiring")
+
+    pr = PullRequest(
+        repo_id=repo.id,
+        number=42,
+        title="Refactor catalog SQL store",
+        body="Per-row JSON decode guard.",
+        state="open",
+        author="contrib",
+    )
+    db.add(pr)
+    db.flush()
+    db.add(
+        PRFile(
+            pr_id=pr.id,
+            filename="backend/app/persistence/catalog.py",
+            status="modified",
+            additions=16,
+            deletions=4,
+            patch=(
+                "@@ -50,40 +51,60 @@\n"
+                "+def _safe_decode(raw):\n"
+                "+    return raw or {}\n"
+                " def _load(session, user_id, key):\n"
+                "-    stmt = select(Item).where(Item.user_id == user_id, Item.key == key.lower("
+            ),
+        )
+    )
+    db.add(
+        PRFile(
+            pr_id=pr.id,
+            filename="backend/tests/test_catalog.py",
+            status="added",
+            additions=8,
+            deletions=0,
+            patch="@@ -1,0 +1,8 @@\n+def test_catalog():\n+    assert True\n",
+        )
+    )
+    db.commit()
+    db.refresh(pr)
+
+    fb = client.post(
+        f"/api/pull-requests/{pr.id}/feedback",
+        json={"label": "false_positive", "note": "Truncated hunk false block."},
+        headers=owner_headers,
+    )
+    assert fb.status_code == 200
+
+    # Before activating evolved policy, pr-readiness eval fails on the feedback case.
+    eval_before = client.post(
+        "/api/evals/pr-readiness/run",
+        json={"repo_id": str(repo.id), "include_feedback": True},
+        headers=owner_headers,
+    )
+    assert eval_before.status_code == 200
+    assert eval_before.json()["result"]["false_blocking_rate"] > 0.0
+
+    # Activate policy with suppress_truncated_hunk_removal_fp=True and custom tool_budget.
+    evolved_cfg = PolicyConfig(
+        review_gate=ReviewGatePolicyConfig(suppress_truncated_hunk_removal_fp=True),
+        tool_budget=ToolRoutingBudgetPolicyConfig(
+            upstream_max_retries=2,
+            upstream_backoff_base_seconds=0.05,
+            workflow_max_replan_rounds=3,
+            tool_repeat_fuse_limit=1,
+        ),
+    )
+    r_pol = client.post(
+        "/api/policies",
+        json={"repo_id": str(repo.id), "policy": evolved_cfg.canonical_dict()},
+        headers=owner_headers,
+    )
+    assert r_pol.status_code == 201
+    assert client.post(f"/api/policies/{r_pol.json()['id']}/activate", json={}, headers=owner_headers).status_code == 200
+
+    # 1. POST /api/evals/pr-readiness/run now honors the active repo policy and passes with 0 false blocks.
+    eval_after = client.post(
+        "/api/evals/pr-readiness/run",
+        json={"repo_id": str(repo.id), "include_feedback": True},
+        headers=owner_headers,
+    )
+    assert eval_after.status_code == 200
+    assert eval_after.json()["result"]["passed"] is True
+    assert eval_after.json()["result"]["false_blocking_rate"] == 0.0
+
+    # 2. Chat conversation tool analyze_pr and engineering workflow run_pr_task honor active review_gate + tool_budget.
+    conv_tools = _build_conversation_tools(repo, None, db)
+    chat_pr_out = await conv_tools["pr_review_agent.analyze_pr"]({}, {"repo_id": str(repo.id)})
+    assert "权限或认证边界存在绕过风险" not in chat_pr_out["answer"]
+
+    wf_context, task_runners = _build_engineering_workflow_runtime(repo, db, "审查 PR #42", {"repo_id": str(repo.id)})
+    assert wf_context["tool_budget"]["workflow_max_replan_rounds"] == 3
+    orchestrator = WorkflowOrchestrator(task_runners)
+    assert orchestrator._max_replans(wf_context, allow_replan=True) == 3
+
+    from app.schemas.workflow import WorkflowClaim, WorkflowSpec, WorkflowTask
+
+    pr_task = WorkflowTask(
+        id="t-pr",
+        agent_name="pr_review_agent",
+        task_type="pr_review",
+        objective="Review PR #42",
+        claim=WorkflowClaim(target_type="pull_request", target_id=str(pr.id), reason="review PR #42"),
+    )
+    spec = WorkflowSpec(workflow_id="wf-1", goal="Review PR #42", trigger_message="审查 PR #42", tasks=[pr_task])
+    pr_wf_res = await task_runners["pr_review"](pr_task, spec, wf_context)
+    assert pr_wf_res.output["blocking_findings"] == []
+
+    # 3. ChatAgent honors tool_budget.tool_repeat_fuse_limit and _client_context strips spoofed policy keys.
+    stripped = _client_context({"tool_budget": {"tool_repeat_fuse_limit": 6}, "review_policy": {}, "ok": 1})
+    assert stripped == {"ok": 1}
+
+    agent = ChatAgent(model=None)
+    state = {
+        "context": {"tool_budget": {"tool_repeat_fuse_limit": 1, "upstream_max_retries": 2, "upstream_backoff_base_seconds": 0.05}},
+        "tool_name_map": {"t_a": "tool.a"},
+        "tool_call_counts": {},
+    }
+    tc = [{"name": "t_a", "args": {"x": 1}, "id": "call-1"}]
+    assert agent._repeated_tool_call(tc, state) is None  # type: ignore[arg-type]
+    assert agent._repeated_tool_call(tc, state) is not None  # type: ignore[arg-type]
+    assert agent._effective_tool_retry_budget(state) == (2, 0.05)  # type: ignore[arg-type]

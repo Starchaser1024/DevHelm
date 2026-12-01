@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
@@ -30,14 +31,42 @@ class ChatAgentToolExecutionMixin:
     _summarize_observation: Any
     _asks_project_overview: Any
 
+    def _effective_repeat_fuse_limit(self, state: ConversationState) -> int:
+        budget = (state.get("context") or {}).get("tool_budget")
+        if isinstance(budget, dict) and budget.get("tool_repeat_fuse_limit") is not None:
+            try:
+                return max(1, min(6, int(budget["tool_repeat_fuse_limit"])))
+            except (TypeError, ValueError):
+                pass
+        return self.max_repeated_tool_calls
+
+    def _effective_tool_retry_budget(self, state: ConversationState) -> tuple[int, float]:
+        budget = (state.get("context") or {}).get("tool_budget")
+        if isinstance(budget, dict):
+            retries = self.tool_retry_attempts
+            backoff = 0.0
+            if budget.get("upstream_max_retries") is not None:
+                try:
+                    retries = max(0, min(8, int(budget["upstream_max_retries"])))
+                except (TypeError, ValueError):
+                    pass
+            if budget.get("upstream_backoff_base_seconds") is not None:
+                try:
+                    backoff = max(0.0, min(5.0, float(budget["upstream_backoff_base_seconds"])))
+                except (TypeError, ValueError):
+                    pass
+            return retries, backoff
+        return self.tool_retry_attempts, 0.0
+
     def _repeated_tool_call(self, tool_calls: list[dict[str, Any]], state: ConversationState) -> dict[str, Any] | None:
         counts = dict(state.get("tool_call_counts") or {})
+        repeat_limit = self._effective_repeat_fuse_limit(state)
         for tool_call in tool_calls:
             safe_action, public_action, _tool_use_id, action_input = self._tool_call_parts(tool_call, state)
             fingerprint = self._tool_call_fingerprint(safe_action, action_input)
             repeat_count = counts.get(fingerprint, 0) + 1
             counts[fingerprint] = repeat_count
-            if repeat_count > self.max_repeated_tool_calls:
+            if repeat_count > repeat_limit:
                 state["tool_call_counts"] = counts
                 return {
                     "tool_name": public_action,
@@ -263,7 +292,8 @@ class ChatAgentToolExecutionMixin:
         action_input: dict[str, Any],
         state: ConversationState,
     ) -> dict[str, Any]:
-        max_attempts = 1 + self.tool_retry_attempts
+        retry_limit, backoff_base = self._effective_tool_retry_budget(state)
+        max_attempts = 1 + retry_limit
         last_error: Exception | None = None
         last_error_kind: ToolErrorKind = "tool_runtime_error"
         retryable = False
@@ -286,6 +316,7 @@ class ChatAgentToolExecutionMixin:
                 retryable = self._is_retriable_tool_error(last_error_kind, public_action)
                 if not retryable or attempt >= max_attempts:
                     break
+                delay_seconds = min(2.0, backoff_base * (2 ** (attempt - 1))) if backoff_base > 0 else 0.0
                 self._append_agent_event(
                     state,
                     "tool_retry",
@@ -294,10 +325,13 @@ class ChatAgentToolExecutionMixin:
                         "tool_name": public_action,
                         "attempt": attempt,
                         "next_attempt": attempt + 1,
+                        "backoff_seconds": round(delay_seconds, 3),
                         "error_kind": last_error_kind,
                         "error": str(exc),
                     },
                 )
+                if delay_seconds > 0:
+                    await asyncio.sleep(delay_seconds)
         error_text = str(last_error or "unknown tool failure")
         return {
             "route": "tool_error",

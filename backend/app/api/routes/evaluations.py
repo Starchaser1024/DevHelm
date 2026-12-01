@@ -21,6 +21,7 @@ from app.services.evals.ragas_runner import (
 from app.services.evals.suites import AUTO_SMOKE_SUITE_ID, list_eval_suites, load_eval_suite
 from app.services.evals.runner import run_basic_eval
 from app.services.permissions import require_permission, write_audit_log
+from app.services.rsi.policy_store import resolve_runtime_policy
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -111,10 +112,16 @@ async def run_pr_readiness_evaluation(
 ) -> EvalRunResponse:
     if payload.repo_id is not None and db.get(Repository, payload.repo_id) is None:
         raise HTTPException(status_code=404, detail="未找到仓库")
+    _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+        db,
+        repo_id=payload.repo_id,
+        routing_key=f"eval:{payload.repo_id or 'global'}",
+    )
     result = await run_pr_merge_readiness_eval(
         db,
         payload.repo_id,
         include_feedback=payload.include_feedback,
+        policy=runtime_policy,
     )
     eval_run = EvalRun(name=payload.name or "pr_merge_readiness", result_json=result)
     db.add(eval_run)

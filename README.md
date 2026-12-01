@@ -60,7 +60,7 @@ flowchart TD
 - **在线 LLM 合并锁定**：`PRReviewAgent._merge_with_fallback` 按确定性收据 `finding_id` 强制锁定 P1 阻断结论，防止模型在润色阶段通过回显同一 `finding_id` 并改写 `blocking=False` 绕过验证门禁。
 
 ### 3. 离线 RSI 策略自进化与灰度回滚闭环
-- **不可变策略版本与演进追踪**（`policy_versions`、`evolution_runs`）：每个策略版本固化 `retrieval`、`review_gate`、`tool_budget` 三类有界参数及规范化 `policy_sha256`、`diff_from_parent_json`；策略内容创建后不可原地修改，仅状态机按受控接口迁移（`candidate` / `canary` / `active` / `archived` / `rolled_back` / `rejected`）。
+- **不可变策略版本与演进追踪**（`policy_versions`、`evolution_runs`）：每个策略版本固化 `retrieval`（排障召回模式/过期过滤/RRF 权重）、`review_gate`（PR 审查与回归评测门禁）与 `tool_budget`（`ChatAgent` 工具重试/退避/重复调用熔断及 `WorkflowOrchestrator` 重规划上限；进程级 `DependencyGuard` 限流器保持启动配置）三类有界参数及规范化 `policy_sha256`、`diff_from_parent_json`；策略内容创建后不可原地修改，仅状态机按受控接口迁移（`candidate` / `canary` / `active` / `archived` / `rolled_back` / `rejected`）。
 - **防泄漏分折归因器（`PolicyReflector`）**：强制只接受 `dev` 或 `db_feedback` 轨迹（传入任何 `held_out` 轨迹直接抛 `ValueError`），对误阻断、召回未命中、过期文档入侵与工具重试耗尽做确定性根因归类，产出通用工程策略 diff，禁止针对单条 PR ID 或特定文件路径写硬编码特判。
 - **Pareto 前沿晋级门禁（`evaluate_pareto_gate`）**：候选策略必须在留出折（`held_out`）与内置 PR 回归集上满足：① 至少一项核心质量指标严格改善；② 其余质量指标、内置回归集通过率、P95 延迟与平均有效 Token 成本均不超出退化容差；否则标记 `rejected` 并禁止直接灰度或激活（`409 Conflict`）。
 - **灰度路由与一键回滚**：支持按 `routing_key` 哈希分桶做 `1%–99%` 确定性灰度（`POST /api/policies/{id}/canary`）、全量激活与一键安全回滚（`POST /api/policies/rollback`），全部写操作受 `settings:manage` RBAC 保护并写入 `audit_logs`。

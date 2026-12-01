@@ -56,26 +56,27 @@ async def get_active_policy(
 ) -> ActivePolicyResolutionResponse:
     if repo_id is not None and db.get(Repository, repo_id) is None:
         raise HTTPException(status_code=404, detail="Repository not found")
-    scope_key = scope_key_for_repo(repo_id)
-    active_row = (
-        db.query(PolicyVersion)
-        .filter(PolicyVersion.scope_key == scope_key, PolicyVersion.status == PolicyVersionStatus.ACTIVE)
-        .order_by(PolicyVersion.version_number.desc())
-        .first()
-    )
-    canary_row = (
-        db.query(PolicyVersion)
-        .filter(PolicyVersion.scope_key == scope_key, PolicyVersion.status == PolicyVersionStatus.CANARY)
-        .order_by(PolicyVersion.version_number.desc())
-        .first()
-    )
+    requested_scope = scope_key_for_repo(repo_id)
     resolved_row, resolved_source, resolved_cfg = resolve_runtime_policy(
         db,
         repo_id=repo_id,
         routing_key=routing_key,
     )
+    effective_scope = resolved_row.scope_key if resolved_row is not None else requested_scope
+    active_row = (
+        db.query(PolicyVersion)
+        .filter(PolicyVersion.scope_key == effective_scope, PolicyVersion.status == PolicyVersionStatus.ACTIVE)
+        .order_by(PolicyVersion.version_number.desc())
+        .first()
+    )
+    canary_row = (
+        db.query(PolicyVersion)
+        .filter(PolicyVersion.scope_key == effective_scope, PolicyVersion.status == PolicyVersionStatus.CANARY)
+        .order_by(PolicyVersion.version_number.desc())
+        .first()
+    )
     return ActivePolicyResolutionResponse(
-        scope_key=scope_key,
+        scope_key=effective_scope,
         active_policy=PolicyVersionResponse.model_validate(active_row) if active_row else None,
         canary_policy=PolicyVersionResponse.model_validate(canary_row) if canary_row else None,
         resolved_policy_id=resolved_row.id if resolved_row else None,

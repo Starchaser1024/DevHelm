@@ -143,7 +143,31 @@ async def test_truncated_hunk_suppression_preserves_real_auth_and_contract_block
     res_explicit = await agent_on.run(explicit_bypass_pr, ctx_clean)
     assert len(res_explicit["blocking_findings"]) >= 1
 
-    # 5. Builtin PR merge-readiness regression suite remains 100% green under evolved policy.
+    # 5. Complete hunk with a '---'-prefixed removed line (e.g. SQL '--' comment at col 0)
+    # must NOT be dropped as a file header and must NOT be misclassified as truncated.
+    triple_dash_delete_pr = {
+        "number": 705,
+        "state": "open",
+        "author": "eve",
+        "title": "Remove top-level SQL guard line",
+        "body": "",
+        "files": [
+            {
+                "filename": "backend/app/services/sql_guard.py",
+                "additions": 0,
+                "deletions": 1,
+                "patch": "@@ -10,2 +10,1 @@\n SELECT 1;\n--- require_permission('admin')\n",
+            }
+        ],
+        "comments": [],
+    }
+    assert detect_truncated_hunk_guard_removals(triple_dash_delete_pr["files"]) == []
+    res_triple_off = await agent_off.run(triple_dash_delete_pr, ctx_clean)
+    res_triple_on = await agent_on.run(triple_dash_delete_pr, ctx_clean)
+    assert len(res_triple_off["blocking_findings"]) >= 1
+    assert len(res_triple_on["blocking_findings"]) >= 1
+
+    # 6. Builtin PR merge-readiness regression suite remains 100% green under evolved policy.
     readiness = await run_pr_merge_readiness_eval(
         db=None,
         include_feedback=False,

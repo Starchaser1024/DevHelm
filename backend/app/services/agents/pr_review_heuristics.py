@@ -490,7 +490,12 @@ def evaluate_verification_receipts(context: dict[str, Any]) -> dict[str, Any]:
 def _parse_patch_hunks(patch: str) -> list[dict[str, Any]]:
     hunks: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
+    old_seen = 0
+    new_seen = 0
     for raw_line in (patch or "").splitlines():
+        if raw_line.startswith("diff --git "):
+            current = None
+            continue
         header = _HUNK_HEADER_COUNTS_RE.match(raw_line)
         if header:
             current = {
@@ -499,13 +504,45 @@ def _parse_patch_hunks(patch: str) -> list[dict[str, Any]]:
                 "lines": [],
             }
             hunks.append(current)
+            old_seen = 0
+            new_seen = 0
             continue
         if current is None:
             continue
-        if raw_line.startswith(("+++", "---")):
+        if (
+            raw_line.startswith(("+++ ", "--- "))
+            and old_seen >= int(current["declared_old"])
+            and new_seen >= int(current["declared_new"])
+        ):
+            current = None
+            continue
+        if raw_line.startswith("\\ No newline at end of file"):
             continue
         current["lines"].append(raw_line)
+        if raw_line.startswith("-"):
+            old_seen += 1
+        elif raw_line.startswith("+"):
+            new_seen += 1
+        elif raw_line.startswith(" ") or raw_line == "":
+            old_seen += 1
+            new_seen += 1
     return hunks
+
+
+def _iter_added_lines(patch: str) -> list[str]:
+    hunks = _parse_patch_hunks(patch)
+    if not hunks:
+        return [
+            line[1:].strip()
+            for line in (patch or "").splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+    return [
+        raw_line[1:].strip()
+        for hunk in hunks
+        for raw_line in hunk["lines"]
+        if raw_line.startswith("+")
+    ]
 
 
 def _iter_removed_lines_with_truncation(patch: str) -> list[tuple[str, bool]]:
@@ -545,11 +582,7 @@ def detect_truncated_hunk_guard_removals(files: list[dict[str, Any]]) -> list[di
         if is_test_file(filename) or is_doc_file(filename):
             continue
         patch = str(item.get("patch") or "")
-        added_joined = "\n".join(
-            line[1:].strip()
-            for line in patch.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        ).lower()
+        added_joined = "\n".join(_iter_added_lines(patch)).lower()
         for removed_line, is_truncated_tail in _iter_removed_lines_with_truncation(patch):
             if not is_truncated_tail:
                 continue
@@ -578,11 +611,7 @@ def detect_auth_bypass(
         if is_test_file(filename) or is_doc_file(filename):
             continue
         patch = str(item.get("patch") or "")
-        added_lines = [
-            line[1:].strip()
-            for line in patch.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        ]
+        added_lines = _iter_added_lines(patch)
         added_joined = "\n".join(added_lines).lower()
         for line in added_lines:
             if any(token in line.lower() for token in _AUTH_BYPASS_ADD_TOKENS):
@@ -614,11 +643,7 @@ def detect_contract_break(
         if not any(part in lowered_path for part in ("schemas/", "routes/", "api/", "controllers/", "dto")):
             continue
         patch = str(item.get("patch") or "")
-        added_joined = "\n".join(
-            line[1:].strip()
-            for line in patch.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        ).lower()
+        added_joined = "\n".join(_iter_added_lines(patch)).lower()
         for line, is_truncated_tail in _iter_removed_lines_with_truncation(patch):
             if suppress_truncated_hunk_removal and is_truncated_tail:
                 continue

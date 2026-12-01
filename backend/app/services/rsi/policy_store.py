@@ -8,6 +8,7 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import EvolutionRun, EvolutionRunStatus, PolicyVersion, PolicyVersionStatus, Repository, User
@@ -65,21 +66,17 @@ def ensure_baseline_policy(
     if active is not None:
         return active
 
-    existing_any = (
-        db.query(PolicyVersion)
-        .filter(PolicyVersion.scope_key == scope_key)
-        .order_by(PolicyVersion.version_number.asc())
-        .first()
-    )
-    if existing_any is not None and existing_any.status != PolicyVersionStatus.REJECTED:
-        existing_any.status = PolicyVersionStatus.ACTIVE
-        existing_any.traffic_percentage = 100
-        existing_any.activated_at = datetime.now(UTC)
-        db.commit()
-        db.refresh(existing_any)
-        return existing_any
+    bootstrap_cfg = PolicyConfig()
+    if repo_id is not None:
+        global_active = (
+            db.query(PolicyVersion)
+            .filter(PolicyVersion.scope_key == "global", PolicyVersion.status == PolicyVersionStatus.ACTIVE)
+            .order_by(PolicyVersion.version_number.desc())
+            .first()
+        )
+        if global_active is not None:
+            bootstrap_cfg = PolicyConfig.model_validate(global_active.policy_json)
 
-    default_cfg = PolicyConfig()
     row = PolicyVersion(
         repo_id=repo_id,
         scope_key=scope_key,
@@ -87,8 +84,8 @@ def ensure_baseline_policy(
         parent_version_id=None,
         status=PolicyVersionStatus.ACTIVE,
         traffic_percentage=100,
-        policy_json=default_cfg.canonical_dict(),
-        policy_sha256=default_cfg.canonical_sha256(),
+        policy_json=bootstrap_cfg.canonical_dict(),
+        policy_sha256=bootstrap_cfg.canonical_sha256(),
         diff_from_parent_json={},
         source="bootstrap",
         notes="Default immutable baseline policy.",
@@ -96,7 +93,22 @@ def ensure_baseline_policy(
         activated_at=datetime.now(UTC),
     )
     db.add(row)
-    db.commit()
+    try:
+        db.flush()
+        write_audit_log(
+            db,
+            user=user,
+            repo_id=repo_id,
+            action="policy.version.bootstrap",
+            target_type="policy_version",
+            target_id=str(row.id),
+            request_json={"scope_key": scope_key},
+            result_json={"version_number": row.version_number, "policy_sha256": row.policy_sha256},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PolicyStateError("Concurrent policy version conflict; retry request") from exc
     db.refresh(row)
     return row
 
@@ -149,18 +161,22 @@ def create_policy_version(
         created_by=user.id if user else None,
     )
     db.add(row)
-    db.flush()
-    write_audit_log(
-        db,
-        user=user,
-        repo_id=repo_id,
-        action="policy.version.create",
-        target_type="policy_version",
-        target_id=str(row.id),
-        request_json={"scope_key": scope_key, "source": source, "diff": diff},
-        result_json={"version_number": row.version_number, "policy_sha256": row.policy_sha256, "status": row.status},
-    )
-    db.commit()
+    try:
+        db.flush()
+        write_audit_log(
+            db,
+            user=user,
+            repo_id=repo_id,
+            action="policy.version.create",
+            target_type="policy_version",
+            target_id=str(row.id),
+            request_json={"scope_key": scope_key, "source": source, "diff": diff},
+            result_json={"version_number": row.version_number, "policy_sha256": row.policy_sha256, "status": row.status},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PolicyStateError("Concurrent policy version conflict; retry request") from exc
     db.refresh(row)
     return row
 
@@ -233,10 +249,6 @@ def activate_policy_version(
         raise PolicyStateError(
             f"Policy version in status={target.status} cannot be activated directly; create a new evaluated version"
         )
-    if target.status == PolicyVersionStatus.ACTIVE and target.traffic_percentage == 100:
-        return target
-
-    now = datetime.now(UTC)
     existing_live = (
         db.query(PolicyVersion)
         .filter(
@@ -246,6 +258,10 @@ def activate_policy_version(
         )
         .all()
     )
+    if target.status == PolicyVersionStatus.ACTIVE and target.traffic_percentage == 100 and not existing_live:
+        return target
+
+    now = datetime.now(UTC)
     for row in existing_live:
         row.status = PolicyVersionStatus.ARCHIVED
         row.traffic_percentage = 0
@@ -263,7 +279,7 @@ def activate_policy_version(
         action="policy.version.activate",
         target_type="policy_version",
         target_id=str(target.id),
-        request_json={"note": note},
+        request_json={"note": note, "archived_ids": [str(row.id) for row in existing_live]},
         result_json={"scope_key": target.scope_key, "version_number": target.version_number},
     )
     db.commit()
@@ -289,6 +305,45 @@ def rollback_policy_version(
     if current_active is None:
         raise PolicyStateError("No active policy version exists in this scope")
 
+    active_canaries = (
+        db.query(PolicyVersion)
+        .filter(
+            PolicyVersion.scope_key == scope_key,
+            PolicyVersion.status == PolicyVersionStatus.CANARY,
+        )
+        .all()
+    )
+
+    # Emergency canary abort: when a canary is running and caller requests rollback with no target
+    # (or explicitly targets the current active baseline), halt the canary without demoting current_active.
+    if active_canaries and (target_version_id is None or target_version_id == current_active.id):
+        aborted_ids = [str(row.id) for row in active_canaries]
+        for row in active_canaries:
+            row.status = PolicyVersionStatus.ROLLED_BACK
+            row.traffic_percentage = 0
+        current_active.traffic_percentage = 100
+        write_audit_log(
+            db,
+            user=user,
+            repo_id=repo_id,
+            action="policy.version.rollback",
+            target_type="policy_version",
+            target_id=str(current_active.id),
+            request_json={
+                "scope_key": scope_key,
+                "rollback_mode": "abort_canary",
+                "aborted_canary_ids": aborted_ids,
+                "reason": reason,
+            },
+            result_json={
+                "restored_version_number": current_active.version_number,
+                "aborted_canary_count": len(aborted_ids),
+            },
+        )
+        db.commit()
+        db.refresh(current_active)
+        return current_active
+
     target: PolicyVersion | None = None
     if target_version_id is not None:
         target = db.get(PolicyVersion, target_version_id)
@@ -297,16 +352,18 @@ def rollback_policy_version(
         if target.scope_key != scope_key:
             raise PolicyStateError("Cross-scope policy rollback is forbidden")
         if target.id == current_active.id:
-            raise PolicyStateError("Target policy version is already active")
-        if target.status == PolicyVersionStatus.REJECTED:
-            raise PolicyStateError("Cannot roll back to a rejected policy version")
+            raise PolicyStateError("Target policy version is already active with no canary to abort")
+        if target.status != PolicyVersionStatus.ARCHIVED:
+            raise PolicyStateError(
+                f"Rollback target must be a previously active archived version (got status={target.status})"
+            )
     else:
         if current_active.parent_version_id is not None:
             candidate_parent = db.get(PolicyVersion, current_active.parent_version_id)
             if (
                 candidate_parent is not None
                 and candidate_parent.scope_key == scope_key
-                and candidate_parent.status != PolicyVersionStatus.REJECTED
+                and candidate_parent.status == PolicyVersionStatus.ARCHIVED
             ):
                 target = candidate_parent
         if target is None:
@@ -322,18 +379,12 @@ def rollback_policy_version(
             )
 
     if target is None:
-        raise PolicyStateError("No previous safe policy version available for rollback")
+        raise PolicyStateError("No previous archived policy version available for rollback")
 
-    active_and_canary = (
-        db.query(PolicyVersion)
-        .filter(
-            PolicyVersion.scope_key == scope_key,
-            PolicyVersion.status.in_([PolicyVersionStatus.ACTIVE, PolicyVersionStatus.CANARY]),
-            PolicyVersion.id != target.id,
-        )
-        .all()
-    )
+    active_and_canary = [current_active, *active_canaries]
     for row in active_and_canary:
+        if row.id == target.id:
+            continue
         row.status = PolicyVersionStatus.ROLLED_BACK
         row.traffic_percentage = 0
 
@@ -350,6 +401,7 @@ def rollback_policy_version(
         target_id=str(target.id),
         request_json={
             "scope_key": scope_key,
+            "rollback_mode": "restore_archived",
             "from_version_id": str(current_active.id),
             "target_version_id": str(target.id),
             "reason": reason,
