@@ -5,13 +5,6 @@ from typing import Any
 from app.schemas.analysis import PRAcceptanceSummary, PREvidenceGap, PRReviewCitation, PRReviewOutput
 from app.services.agents.base import BaseAgent
 from app.services.agents.pr_review_heuristics import (
-    _AUTH_BYPASS_ADD_TOKENS,
-    _AUTH_GUARD_TOKENS,
-    _BACKTICK_TOKEN_RE,
-    _CONTRACT_TOKENS,
-    _DOC_SUFFIXES,
-    _HUNK_HEADER_RE,
-    _ORM_SCHEMA_TOKENS,
     build_diff_citation,
     build_finding,
     build_test_suggestions,
