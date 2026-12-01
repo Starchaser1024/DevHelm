@@ -227,7 +227,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.paths:
         targets = [Path(item).resolve() for item in args.paths]
-        base_dir = REPO_ROOT if all(str(p).startswith(str(REPO_ROOT)) for p in targets) else None
+        resolved_root = REPO_ROOT.resolve()
+        base_dir = resolved_root if all(p.is_relative_to(resolved_root) for p in targets) else None
         violations = scan_targets(targets, base_dir=base_dir)
     else:
         targets = collect_repo_files(REPO_ROOT)

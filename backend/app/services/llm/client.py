@@ -12,7 +12,7 @@ from app.services.rate_limiter import CircuitOpenError, UpstreamRateLimitError, 
 class LLMClient:
     def __init__(self) -> None:
         self.base_url = settings.llm_base_url.rstrip("/")
-        self.api_key = settings.llm_api_key
+        self.api_key = (settings.llm_api_key or "").strip() or None
         self.model = settings.llm_model
 
     async def chat_json(
@@ -68,20 +68,32 @@ class LLMClient:
             ],
         }
         payload.update(prompt_cache_model_kwargs())
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json=payload,
-            )
-            try:
+        guard = get_dependency_guard("llm")
+
+        async def _request() -> str:
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json=payload,
+                )
                 response.raise_for_status()
-            except httpx.HTTPStatusError:
-                return ""
-            return str(response.json()["choices"][0]["message"].get("content") or "")
+                return str(response.json()["choices"][0]["message"].get("content") or "")
+
+        try:
+            return await guard.execute(_request)
+        except (UpstreamRateLimitError, CircuitOpenError, httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+            return ""
 
     async def chat_text_stream(self, system_prompt: str, messages: list[dict[str, str]]) -> AsyncIterator[str]:
         if not self.api_key:
+            return
+
+        guard = get_dependency_guard("llm")
+        try:
+            guard.breaker.before_call()
+            await guard.bucket.acquire()
+        except CircuitOpenError:
             return
 
         payload_messages = [{"role": "system", "content": system_prompt}, *messages]
@@ -96,8 +108,11 @@ class LLMClient:
             ) as response:
                 try:
                     response.raise_for_status()
-                except httpx.HTTPStatusError:
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in {429, 502, 503, 504}:
+                        guard.breaker.record_failure()
                     return
+                guard.breaker.record_success()
                 async for line in response.aiter_lines():
                     if not line.startswith("data: "):
                         continue

@@ -38,7 +38,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from app.db.bootstrap import ensure_schema_compatibility
-from app.db.models import ActionDraft, AnalysisResult, BackgroundJob, JobStatus, Repository, WebhookDelivery
+from app.db.models import ActionDraft, AnalysisResult, BackgroundJob, JobStatus, PRHeadState, Repository, WebhookDelivery
 from app.db.session import configure_sqlite_engine
 
 
@@ -567,8 +567,8 @@ async def benchmark_3_chaos_fault_injection(
         lease_ttl=2.0,
         heartbeat=0.6,
         poll_interval=0.05,
-        per_repo_max_inflight=8,
-        disable_singleflight=True,
+        per_repo_max_inflight=16,
+        disable_singleflight=False,
     )
     worker_b = _spawn_worker(
         env,
@@ -577,8 +577,8 @@ async def benchmark_3_chaos_fault_injection(
         lease_ttl=2.0,
         heartbeat=0.6,
         poll_interval=0.05,
-        per_repo_max_inflight=8,
-        disable_singleflight=True,
+        per_repo_max_inflight=16,
+        disable_singleflight=False,
     )
 
     killed_pid: int | None = None
@@ -668,8 +668,87 @@ async def benchmark_3_chaos_fault_injection(
                 if version < 3:
                     await asyncio.sleep(0.15)
 
-            # Wait for all 8 chaos jobs + PR #500 v3 to settle into terminal states.
-            drain_deadline = time.monotonic() + 45.0
+            # 2b) Inject out-of-order cancelled + failure CI webhooks for stale sha-pr500-v1.
+            for late_conclusion in ("cancelled", "failure"):
+                late_payload = {
+                    "repository": {"full_name": repo_full_name},
+                    "create_action_draft": True,
+                    "workflow_run": {
+                        "id": 90590 if late_conclusion == "cancelled" else 90591,
+                        "name": "PRFenceCI",
+                        "status": "completed",
+                        "conclusion": late_conclusion,
+                        "head_sha": "sha-pr500-v1",
+                        "pull_requests": [{"number": 500}],
+                        "logs_text": _build_unique_failure_log(f"pr500_late_{late_conclusion}", 500),
+                    },
+                }
+                late_raw = json.dumps(late_payload).encode("utf-8")
+                late_resp = await client.post(
+                    "/api/webhooks/github",
+                    content=late_raw,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-GitHub-Event": "workflow_run",
+                        "X-GitHub-Delivery": f"chaos-pr500-late-{late_conclusion}",
+                        "X-Hub-Signature-256": _sign_body(late_raw, secret),
+                    },
+                )
+                late_resp.raise_for_status()
+
+            # 3) Singleflight leader supersede chaos: PR #601 and PR #602 share a failure fingerprint;
+            # supersede PR #601 mid-flight and verify PR #602 still completes with its own SHA draft.
+            shared_chaos_log = (
+                "2026-12-01T12:15:00.000Z [pid 31337] ERROR RuntimeError: shared chaos dns outage 503\n"
+            )
+            for pr_num, sha_val in ((601, "sha-pr601-v1"), (602, "sha-pr602-v1")):
+                sf_payload = {
+                    "repository": {"full_name": repo_full_name},
+                    "create_action_draft": True,
+                    "workflow_run": {
+                        "id": 91000 + pr_num,
+                        "name": "SharedChaosCI",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "head_sha": sha_val,
+                        "pull_requests": [{"number": pr_num}],
+                        "logs_text": shared_chaos_log,
+                    },
+                }
+                sf_raw = json.dumps(sf_payload).encode("utf-8")
+                sf_resp = await client.post(
+                    "/api/webhooks/github",
+                    content=sf_raw,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-GitHub-Event": "workflow_run",
+                        "X-GitHub-Delivery": f"chaos-sf-pr{pr_num}-v1",
+                        "X-Hub-Signature-256": _sign_body(sf_raw, secret),
+                    },
+                )
+                sf_resp.raise_for_status()
+
+            await asyncio.sleep(0.15)
+            pr601_push = {
+                "repository": {"full_name": repo_full_name},
+                "action": "synchronize",
+                "pull_request": {"number": 601, "head": {"sha": "sha-pr601-v2"}},
+            }
+            pr601_raw = json.dumps(pr601_push).encode("utf-8")
+            p601_resp = await client.post(
+                "/api/webhooks/github",
+                content=pr601_raw,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Delivery": "chaos-sf-pr601-v2-push",
+                    "X-Hub-Signature-256": _sign_body(pr601_raw, secret),
+                },
+            )
+            p601_resp.raise_for_status()
+
+            # Wait for all chaos, PR #500, and PR #601/#602 jobs to settle into terminal states.
+            drain_deadline = time.monotonic() + 60.0
             while time.monotonic() < drain_deadline:
                 q = (await client.get("/api/jobs/metrics/queue")).json()
                 if q["queued"] == 0 and q["running"] == 0 and q["waiting_singleflight"] == 0:
@@ -691,6 +770,7 @@ async def benchmark_3_chaos_fault_injection(
         target_ids = [a.target_id for a in all_analyses]
         duplicate_results = len(target_ids) - len(set(target_ids))
 
+        pr500_state = db.query(PRHeadState).filter(PRHeadState.pr_number == 500).one()
         pr500_jobs = db.query(BackgroundJob).filter(BackgroundJob.pr_number == 500).all()
         pr500_superseded = sum(1 for j in pr500_jobs if j.status == JobStatus.SUPERSEDED)
         pr500_completed_shas = [j.head_sha for j in pr500_jobs if j.status == JobStatus.COMPLETED]
@@ -706,6 +786,11 @@ async def benchmark_3_chaos_fault_injection(
         )
         valid_v3_drafts = db.query(ActionDraft).filter(ActionDraft.head_sha == "sha-pr500-v3").count()
 
+        pr602_jobs = db.query(BackgroundJob).filter(BackgroundJob.pr_number == 602).all()
+        pr602_completed = all(j.status == JobStatus.COMPLETED for j in pr602_jobs) and len(pr602_jobs) == 1
+        pr602_draft = db.query(ActionDraft).filter(ActionDraft.head_sha == "sha-pr602-v1").one_or_none()
+        pr602_draft_has_own_sha = bool(pr602_draft and "sha-pr60" in pr602_draft.title and "sha-pr601" not in pr602_draft.title)
+
     engine.dispose()
     llm_snap = mock_llm.snapshot()
     return {
@@ -719,11 +804,15 @@ async def benchmark_3_chaos_fault_injection(
         "llm_429_injected_and_handled": llm_snap["rate_limited_requests"],
         "llm_succeeded_requests": llm_snap["succeeded_requests"],
         "duplicate_analysis_results": duplicate_results,
+        "pr500_latest_head_sha": pr500_state.latest_head_sha,
+        "pr500_fencing_token": int(pr500_state.fencing_token),
         "pr500_superseded_jobs": pr500_superseded,
         "pr500_completed_shas": pr500_completed_shas,
         "stale_sha_analysis_overwrites": stale_analyses,
         "stale_sha_action_drafts": stale_drafts,
         "latest_sha_v3_action_drafts": valid_v3_drafts,
+        "singleflight_leader_superseded_follower_completed": pr602_completed,
+        "singleflight_follower_draft_own_sha": pr602_draft_has_own_sha,
     }
 
 

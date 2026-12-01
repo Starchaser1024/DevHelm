@@ -7,9 +7,9 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
-from app.db.models import AnalysisResult, CodeRelation, CodeSymbol, Conversation, Document, PullRequest, Repository, WorkflowRun
+from app.db.models import AnalysisResult, CodeRelation, CodeSymbol, Conversation, Document, PullRequest, Repository, StreamEvent, WorkflowRun
 from app.db.session import get_db
 from app.schemas.ci import CIAnalysisResponse, WorkflowRunResponse
 from app.services.agents.ci_debug_agent import CIDebugAgent
@@ -17,7 +17,7 @@ from app.services.chat_memory import ContextAssembler
 from app.services.code_search import search_repository_code
 from app.services.rag.indexing import sanitize_ci_log
 from app.services.rag.retrieval import search_similar_documents
-from app.services.sse_stream import append_stream_event, format_sse_event, list_stream_events_after, parse_last_event_id
+from app.services.sse_stream import append_stream_event, format_sse_event, iter_resumable_sse, parse_last_event_id
 from app.services.worktree_manager import prepare_pr_worktree
 
 router = APIRouter()
@@ -467,13 +467,38 @@ async def _ci_analysis_sse(
     conversation_id: UUID | None,
     db: Session,
     last_event_id: int = 0,
+    max_idle_seconds: float = 15.0,
 ) -> AsyncIterator[str]:
     stream_key = f"ci:{run_id}"
     if last_event_id > 0:
-        replayed = list_stream_events_after(db, stream_key=stream_key, last_event_id=last_event_id)
-        if replayed:
-            for item in replayed:
-                yield format_sse_event(int(item.id), item.event_type, item.payload_json or {})
+        has_history = (
+            db.query(StreamEvent.id)
+            .filter(StreamEvent.stream_key == stream_key)
+            .first()
+            is not None
+        )
+        if has_history:
+            terminal_seen = (
+                db.query(StreamEvent.id)
+                .filter(
+                    StreamEvent.stream_key == stream_key,
+                    StreamEvent.id <= last_event_id,
+                    StreamEvent.event_type.in_(("final", "error")),
+                )
+                .first()
+                is not None
+            )
+            if terminal_seen:
+                return
+            session_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+            async for frame in iter_resumable_sse(
+                session_factory,
+                stream_key=stream_key,
+                last_event_id=last_event_id,
+                terminal_events=frozenset({"final", "error"}),
+                max_idle_seconds=max_idle_seconds,
+            ):
+                yield frame
             return
 
     run = db.get(WorkflowRun, run_id)
@@ -572,11 +597,12 @@ async def analyze_workflow_run_stream(
     conversation_id: UUID | None = Query(default=None),
     last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),
     last_event_id_query: int | None = Query(default=None, alias="last_event_id"),
+    max_idle_seconds: float = Query(default=15.0, ge=0.1, le=60.0),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
     cursor = parse_last_event_id(last_event_id_header, last_event_id_query)
     return StreamingResponse(
-        _ci_analysis_sse(run_id, conversation_id, db, last_event_id=cursor),
+        _ci_analysis_sse(run_id, conversation_id, db, last_event_id=cursor, max_idle_seconds=max_idle_seconds),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

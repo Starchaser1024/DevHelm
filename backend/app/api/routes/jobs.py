@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.db.models import BackgroundJob, JobStatus
 from app.db.session import SessionLocal, get_db
 from app.services.job_queue import get_queue_metrics
+from app.services.permissions import require_permission
 from app.services.singleflight import get_singleflight_metrics
 from app.services.sse_stream import iter_resumable_sse, parse_last_event_id
 
@@ -46,7 +47,7 @@ def _serialize_job(job: BackgroundJob) -> dict:
     }
 
 
-@router.get("")
+@router.get("", dependencies=[Depends(require_permission("repo:read"))])
 async def list_jobs(
     repo_id: UUID | None = Query(default=None),
     job_status: str | None = Query(default=None, alias="status"),
@@ -62,17 +63,17 @@ async def list_jobs(
     return [_serialize_job(item) for item in rows]
 
 
-@router.get("/metrics/queue")
+@router.get("/metrics/queue", dependencies=[Depends(require_permission("repo:read"))])
 async def queue_metrics(db: Session = Depends(get_db)) -> dict:
     return get_queue_metrics(db)
 
 
-@router.get("/metrics/singleflight")
+@router.get("/metrics/singleflight", dependencies=[Depends(require_permission("repo:read"))])
 async def singleflight_metrics(db: Session = Depends(get_db)) -> dict:
     return get_singleflight_metrics(db)
 
 
-@router.get("/{job_id}")
+@router.get("/{job_id}", dependencies=[Depends(require_permission("repo:read"))])
 async def get_job(job_id: UUID, db: Session = Depends(get_db)) -> dict:
     job = db.get(BackgroundJob, job_id)
     if job is None:
@@ -80,7 +81,7 @@ async def get_job(job_id: UUID, db: Session = Depends(get_db)) -> dict:
     return _serialize_job(job)
 
 
-@router.post("/{job_id}/requeue")
+@router.post("/{job_id}/requeue", dependencies=[Depends(require_permission("repo:sync"))])
 async def requeue_dlq_job(job_id: UUID, db: Session = Depends(get_db)) -> dict:
     job = db.get(BackgroundJob, job_id)
     if job is None:
@@ -100,7 +101,7 @@ async def requeue_dlq_job(job_id: UUID, db: Session = Depends(get_db)) -> dict:
     return _serialize_job(job)
 
 
-@router.get("/{job_id}/events")
+@router.get("/{job_id}/events", dependencies=[Depends(require_permission("repo:read"))])
 async def stream_job_events(
     job_id: UUID,
     last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),

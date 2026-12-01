@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import WebhookDelivery
 from app.db.session import SessionLocal, get_db
+from app.services.permissions import require_permission
 from app.services.webhook_ingest import (
     WebhookSignatureError,
     ingest_webhook_delivery,
@@ -70,7 +71,7 @@ async def github_webhook(
     )
 
 
-@router.get("/deliveries/{delivery_id}")
+@router.get("/deliveries/{delivery_id}", dependencies=[Depends(require_permission("repo:read"))])
 async def get_webhook_delivery(delivery_id: str, db: Session = Depends(get_db)) -> dict:
     delivery = db.query(WebhookDelivery).filter(WebhookDelivery.delivery_id == delivery_id).one_or_none()
     if delivery is None:

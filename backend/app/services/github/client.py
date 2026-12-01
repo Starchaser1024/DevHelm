@@ -8,7 +8,8 @@ from app.services.rate_limiter import get_dependency_guard
 
 class GitHubClient:
     def __init__(self, token: str | None = None, base_url: str | None = None) -> None:
-        self.token = token or settings.github_token
+        raw_token = token if token is not None else settings.github_token
+        self.token = (raw_token or "").strip() or None
         self.base_url = (base_url or settings.github_api_base_url).rstrip("/")
 
     def _headers(self) -> dict[str, str]:

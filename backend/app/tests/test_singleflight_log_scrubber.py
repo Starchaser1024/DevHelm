@@ -118,12 +118,14 @@ def test_singleflight_concurrent_election_fanout_fencing_and_leader_retry(tmp_pa
             assert retry_acq.role == "leader"
             assert retry_acq.group_id == leader_acq.group_id
 
-            # Supersede the leader's own PR while followers remain valid: followers must still get fanout.
+            # Supersede one follower's PR while leader and remaining 10 followers remain valid.
+            superseded_follower_id = followers[0][0]
+            superseded_follower = db.get(BackgroundJob, superseded_follower_id)
             advance_pr_head_and_supersede(
                 db,
                 repo_id=repo_id,
-                pr_number=leader_job.pr_number,
-                head_sha="sha-leader-v2",
+                pr_number=superseded_follower.pr_number,
+                head_sha="sha-follower-v2",
             )
             db.commit()
 
@@ -134,9 +136,9 @@ def test_singleflight_concurrent_election_fanout_fencing_and_leader_retry(tmp_pa
                 result_json={"root_cause": "Shared registry mirror 503", "failure_type": "dependency"},
                 model_name="mock-llm",
             )
-            assert outcome.leader_superseded is True
-            assert outcome.leader_completed is False
-            assert outcome.followers_completed == 11
+            assert outcome.leader_completed is True
+            assert outcome.leader_superseded is False
+            assert outcome.followers_completed == 10
             assert outcome.followers_superseded == 0
 
             # A late arrival within the window hits the completed cache immediately.
@@ -166,7 +168,7 @@ def test_singleflight_concurrent_election_fanout_fencing_and_leader_retry(tmp_pa
             assert metrics["total_groups"] == 1
             assert metrics["completed_groups"] == 1
             assert metrics["total_hits"] == 13
-            assert metrics["saved_llm_calls"] == 12
+            assert metrics["saved_llm_calls"] == 11
             assert db.query(AnalysisResult).count() == 11
     finally:
         engine.dispose()
