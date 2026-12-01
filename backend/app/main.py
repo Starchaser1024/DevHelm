@@ -16,6 +16,7 @@ from app.api.routes import (
     evaluations,
     feedback,
     issues,
+    jobs,
     knowledge,
     project_index,
     pull_requests,
@@ -31,6 +32,7 @@ from app.core.config import settings
 from app.db.bootstrap import bootstrap_application_state
 from app.services.rag.vector_store import MilvusUnavailableError
 from app.services.scheduler import periodic_repo_sync_loop
+from app.services.worker_runtime import StatelessWorker
 
 
 def _cors_origins() -> list[str]:
@@ -48,9 +50,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     bootstrap_application_state(app)
     if settings.auto_sync_enabled:
         app.state.repo_sync_task = asyncio.create_task(periodic_repo_sync_loop())
+    if settings.worker_embedded_enabled:
+        worker = StatelessWorker()
+        app.state.embedded_worker = worker
+        app.state.embedded_worker_task = asyncio.create_task(worker.run_forever())
     try:
         yield
     finally:
+        worker = getattr(app.state, "embedded_worker", None)
+        worker_task = getattr(app.state, "embedded_worker_task", None)
+        if worker is not None:
+            worker.stop()
+        if worker_task is not None:
+            worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
         task = getattr(app.state, "repo_sync_task", None)
         if task is not None:
             task.cancel()
@@ -95,6 +109,7 @@ def create_app() -> FastAPI:
     app.include_router(code_graph.router, prefix="/api", tags=["code_graph"])
     app.include_router(evaluations.router, prefix="/api/evals", tags=["evaluations"])
     app.include_router(webhooks.router, prefix="/api/webhooks", tags=["webhooks"])
+    app.include_router(jobs.router, prefix="/api/jobs", tags=["jobs"])
 
     @app.get("/health")
     async def health() -> dict[str, str]:

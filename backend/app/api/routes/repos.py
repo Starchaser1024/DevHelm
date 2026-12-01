@@ -11,7 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.db.models import ActionDraft, AgentRun, AgentTaskRun, AgentWorkflowRun, AnalysisResult, AuditLog, ChatFeedback, ChatMessage, ChatSession, CodeRelation, CodeSymbol, Conversation, ConversationMemory, Document, EvidenceItem, Issue, KnowledgeBaseConfig, KnowledgeGraphEdge, KnowledgeSourceDocument, MemoryCandidate, PRFile, PRReviewComment, ProjectIndexState, PullRequest, RecallEvent, Repository, RetrievalTestRun, ThreadMemory, User, WorkflowRun, Workspace
+from app.db.models import ActionDraft, AgentRun, AgentTaskRun, AgentWorkflowRun, AnalysisResult, AuditLog, BackgroundJob, ChatFeedback, ChatMessage, ChatSession, CodeRelation, CodeSymbol, Conversation, ConversationMemory, Document, EvidenceItem, Issue, KnowledgeBaseConfig, KnowledgeGraphEdge, KnowledgeSourceDocument, MemoryCandidate, PRFile, PRHeadState, PRReviewComment, ProjectIndexState, PullRequest, RecallEvent, Repository, RetrievalTestRun, StreamEvent, ThreadMemory, User, WebhookDelivery, WorkflowRun, Workspace
 from app.db.session import get_db
 from app.schemas.repos import RepoConnectRequest, RepoConnectResponse, RepoResponse, RepoSyncRequest, RepoSyncResponse
 from app.core.config import settings
@@ -335,6 +335,7 @@ async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
     issue_ids = [item.id for item in db.query(Issue.id).filter(Issue.repo_id == repo.id).all()]
     pr_ids = [item.id for item in db.query(PullRequest.id).filter(PullRequest.repo_id == repo.id).all()]
     run_ids = [item.id for item in db.query(WorkflowRun.id).filter(WorkflowRun.repo_id == repo.id).all()]
+    job_ids = [item.id for item in db.query(BackgroundJob.id).filter(BackgroundJob.repo_id == repo.id).all()]
     conversation_ids = [item.id for item in db.query(Conversation.id).filter(Conversation.repo_id == repo.id).all()]
     session_ids = [
         item.id
@@ -361,7 +362,7 @@ async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
 
     for target_type, ids in [
         ("issue", issue_ids),
-        ("pull_request", pr_ids),
+        ("pull_request", pr_ids + job_ids),
         ("workflow_run", run_ids),
     ]:
         if ids:
@@ -369,6 +370,10 @@ async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
                 AnalysisResult.target_type == target_type,
                 AnalysisResult.target_id.in_(ids),
             ).delete(synchronize_session=False)
+
+    stream_keys = [f"job:{jid}" for jid in job_ids] + [f"ci:{rid}" for rid in run_ids]
+    if stream_keys:
+        db.query(StreamEvent).filter(StreamEvent.stream_key.in_(stream_keys)).delete(synchronize_session=False)
 
     knowledge_sources = (
         db.query(KnowledgeSourceDocument)
@@ -443,6 +448,9 @@ async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
             AgentRun.conversation_id.in_(conversation_ids) if conversation_ids else False,
         )
     ).delete(synchronize_session=False)
+    db.query(BackgroundJob).filter(BackgroundJob.repo_id == repo.id).delete(synchronize_session=False)
+    db.query(PRHeadState).filter(PRHeadState.repo_id == repo.id).delete(synchronize_session=False)
+    db.query(WebhookDelivery).filter(WebhookDelivery.repo_id == repo.id).delete(synchronize_session=False)
     db.query(Conversation).filter(Conversation.repo_id == repo.id).delete(synchronize_session=False)
     db.query(Issue).filter(Issue.repo_id == repo.id).delete(synchronize_session=False)
     db.query(PullRequest).filter(PullRequest.repo_id == repo.id).delete(synchronize_session=False)

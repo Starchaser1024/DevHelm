@@ -290,7 +290,10 @@ class RagasCollectionsScorer:
         metric_names: set[str] | None = None,
     ) -> tuple[dict[str, float], dict[str, str]]:
         messages = self._messages(user_input, response, tool_calls, tool_observations)
-        wants = lambda name: metric_names is None or name in metric_names
+
+        def wants(name: str) -> bool:
+            return metric_names is None or name in metric_names
+
         calls: dict[str, Any] = {}
         if wants("context_precision"):
             calls["context_precision"] = self.metrics["context_precision"].ascore(

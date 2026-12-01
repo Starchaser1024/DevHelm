@@ -6,9 +6,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.security import decrypt_token
-from app.db.models import ActionDraft, AuditLog, Issue, PullRequest, Repository, User
+from app.db.models import ActionDraft, AuditLog, Issue, PRHeadState, PullRequest, Repository, User
 from app.db.session import get_db
 from app.schemas.action_drafts import ActionDraftConfirmResponse, ActionDraftCreateRequest, ActionDraftResponse, AuditLogResponse
+from app.services.fencing import StaleFencingError, assert_fencing_current, parse_optional_int
 from app.services.github.client import GitHubClient
 from app.services.permissions import require_permission, write_audit_log
 
@@ -71,6 +72,31 @@ async def create_action_draft(
     repo = db.get(Repository, payload.repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="未找到仓库")
+    raw_pr_number = (payload.metadata or {}).get("pr_number")
+    pr_number = parse_optional_int(raw_pr_number)
+    if raw_pr_number is not None and pr_number is None:
+        raise HTTPException(status_code=400, detail="metadata.pr_number must be an integer")
+
+    effective_head_sha = payload.head_sha.strip() if payload.head_sha else None
+    effective_fencing_token = payload.fencing_token
+    if pr_number is not None:
+        head_state = (
+            db.query(PRHeadState)
+            .filter(PRHeadState.repo_id == payload.repo_id, PRHeadState.pr_number == pr_number)
+            .one_or_none()
+        )
+        if head_state is not None:
+            try:
+                assert_fencing_current(
+                    db,
+                    repo_id=payload.repo_id,
+                    pr_number=pr_number,
+                    head_sha=effective_head_sha,
+                    fencing_token=effective_fencing_token,
+                    lock_row=True,
+                )
+            except StaleFencingError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
     draft = ActionDraft(
         repo_id=payload.repo_id,
         draft_type=payload.draft_type,
@@ -79,6 +105,8 @@ async def create_action_draft(
         title=payload.title,
         content=payload.content,
         risk_level=payload.risk_level,
+        head_sha=effective_head_sha,
+        fencing_token=effective_fencing_token,
         created_by=user.id,
         meta=payload.metadata,
     )
@@ -168,6 +196,22 @@ async def confirm_action_draft(
     repo = db.get(Repository, draft.repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="未找到仓库")
+    pr_number = parse_optional_int((draft.meta or {}).get("pr_number"))
+    if pr_number is not None and (draft.fencing_token is not None or draft.head_sha):
+        try:
+            assert_fencing_current(
+                db,
+                repo_id=draft.repo_id,
+                pr_number=pr_number,
+                head_sha=draft.head_sha,
+                fencing_token=draft.fencing_token,
+                lock_row=True,
+            )
+        except StaleFencingError as exc:
+            draft.status = "superseded"
+            draft.error_message = str(exc)
+            db.commit()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         result = await _execute_github_draft(db, draft, repo)
         draft.status = "executed"

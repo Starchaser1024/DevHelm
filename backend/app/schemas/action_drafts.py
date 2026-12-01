@@ -12,6 +12,8 @@ class ActionDraftCreateRequest(BaseModel):
     title: str = ""
     content: str
     risk_level: str = "medium"
+    head_sha: str | None = None
+    fencing_token: int | None = None
     metadata: dict = Field(default_factory=dict)
 
 
@@ -25,6 +27,8 @@ class ActionDraftResponse(BaseModel):
     content: str
     risk_level: str
     status: str
+    head_sha: str | None = None
+    fencing_token: int | None = None
     execution_result: dict | None = None
     error_message: str | None = None
     metadata: dict = Field(default_factory=dict, alias="meta")
