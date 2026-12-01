@@ -497,20 +497,33 @@ def search_troubleshooting_db(
     mode: TroubleshootingRetrievalMode = "hybrid_rerank",
     top_k: int = 5,
     stale_policy: StalePolicy = "filter",
+    exclude_source_id: str | uuid.UUID | None = None,
+    max_chunks_per_source: int = 1,
     embed_fn: Callable[[str], list[float]] | None = None,
 ) -> TroubleshootingSearchResult:
     repo_uuid = repo_id if isinstance(repo_id, uuid.UUID) else uuid.UUID(str(repo_id))
-    rows = (
-        db.query(Document)
-        .filter(
-            Document.repo_id == repo_uuid,
-            Document.source_type.in_(sorted(RAG_SOURCE_TYPES)),
-        )
-        .all()
+    exclude_uuid: uuid.UUID | None = None
+    if exclude_source_id is not None and str(exclude_source_id).strip():
+        try:
+            exclude_uuid = (
+                exclude_source_id
+                if isinstance(exclude_source_id, uuid.UUID)
+                else uuid.UUID(str(exclude_source_id))
+            )
+        except ValueError:
+            exclude_uuid = None
+
+    row_query = db.query(Document).filter(
+        Document.repo_id == repo_uuid,
+        Document.source_type.in_(sorted(RAG_SOURCE_TYPES)),
     )
+    if exclude_uuid is not None:
+        row_query = row_query.filter(Document.source_id != exclude_uuid)
+    rows = row_query.all()
     docs: list[TroubleshootingDocument] = []
     for row in rows:
         meta = dict(row.meta or {})
+        meta.setdefault("source_id", str(row.source_id))
         clean_title = (row.title or "").strip() or str(row.id)
         clean_content = (row.content or "").strip() or clean_title
         docs.append(
@@ -530,11 +543,26 @@ def search_troubleshooting_db(
             )
         )
     retriever = TroubleshootingRetriever(docs, embed_fn=embed_fn)
+    fetch_k = min(50, max(top_k * 6, 30)) if max_chunks_per_source > 0 else top_k
     query = TroubleshootingQuery(
         query_id=f"db-{repo_uuid.hex[:8]}",
         raw_log=raw_log,
         title=title,
         changed_files=list(changed_files or []),
-        top_k=top_k,
+        top_k=fetch_k,
     )
-    return retriever.search(query, mode=mode, stale_policy=stale_policy)
+    result = retriever.search(query, mode=mode, stale_policy=stale_policy)
+    if max_chunks_per_source > 0 and result.hits:
+        source_counts: Counter[tuple[str, str]] = Counter()
+        deduped_hits: list[TroubleshootingHit] = []
+        for hit in result.hits:
+            source_id = str(hit.metadata.get("source_id") or hit.doc_id)
+            key = (hit.source_type, source_id)
+            if source_counts[key] >= max_chunks_per_source:
+                continue
+            source_counts[key] += 1
+            deduped_hits.append(hit.model_copy(update={"rank": len(deduped_hits) + 1}))
+            if len(deduped_hits) >= top_k:
+                break
+        result = result.model_copy(update={"hits": deduped_hits})
+    return result

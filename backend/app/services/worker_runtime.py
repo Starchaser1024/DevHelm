@@ -299,6 +299,7 @@ class StatelessWorker:
             snapshot["repo_id"],
             raw_log,
             workflow_name,
+            snapshot.get("workflow_run_id"),
         )
         wf_input = {
             "id": str(snapshot.get("workflow_run_id") or job_id),
@@ -352,6 +353,7 @@ class StatelessWorker:
         repo_id: uuid.UUID,
         raw_log: str,
         title: str,
+        exclude_source_id: uuid.UUID | None = None,
     ) -> list[dict[str, Any]]:
         with self.session_factory() as db:
             result = search_troubleshooting_db(
@@ -362,6 +364,7 @@ class StatelessWorker:
                 mode="hybrid_rerank",
                 top_k=5,
                 stale_policy="filter",
+                exclude_source_id=exclude_source_id,
             )
             return [hit.model_dump(mode="json") for hit in result.hits]
 

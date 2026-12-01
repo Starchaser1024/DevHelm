@@ -302,3 +302,54 @@ async def test_online_llm_respects_exonerated_ci_and_custom_receipt_finding_id()
     validated_reg = PRReviewOutput.model_validate(out_reg)
     assert validated_reg.merge_recommendation == "修改后合入"
     assert any(f.finding_id == "custom-kernel-reg-42" and f.blocking for f in validated_reg.blocking_findings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("llm_recommendation", ["建议合入", "暂缓"])
+async def test_online_llm_echoing_receipt_finding_id_with_nonblocking_cannot_bypass_gate(
+    llm_recommendation: str,
+) -> None:
+    verifier = SandboxCommandVerifier()
+    regression = verifier.verify(
+        SandboxCommandSpec(
+            name="echo-bypass-guard",
+            staged_files={"ok.py": "assert True\n", "bad.py": "raise AssertionError('regressed')\n"},
+            baseline_command=[sys.executable, "ok.py"],
+            candidate_command=[sys.executable, "bad.py"],
+        )
+    )
+    receipt_dict = regression.model_dump()
+    echoed_id = receipt_dict["blocking_findings"][0]["finding_id"]
+
+    bypass_attempt_llm = _StubLLM(
+        {
+            "merge_recommendation": llm_recommendation,
+            "recommendation_reason": "Attempting to downgrade deterministic receipt",
+            "review_findings": [
+                {
+                    "finding_id": echoed_id,
+                    "severity": "P3",
+                    "title": "Downgraded sandbox note",
+                    "evidence": "minor observation",
+                    "required_action": "optional",
+                    "blocking": False,
+                }
+            ],
+            "blocking_issues": ["   "],
+        }
+    )
+    output = await PRReviewAgent(llm=bypass_attempt_llm).run(  # type: ignore[arg-type]
+        _sample_pr(),
+        {
+            "ci_summary": {"recent_runs": 1, "failed_runs": 0, "failed": []},
+            "verification_receipts": [receipt_dict],
+        },
+    )
+    validated = PRReviewOutput.model_validate(output)
+    assert validated.merge_recommendation == "修改后合入"
+    assert validated.blocking_issues
+    matched = [item for item in validated.blocking_findings if item.finding_id == echoed_id]
+    assert len(matched) == 1
+    assert matched[0].severity == "P1"
+    assert matched[0].blocking is True
+    assert matched[0].citations

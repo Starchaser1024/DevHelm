@@ -196,16 +196,18 @@ class PRReviewAgent(BaseAgent):
                 or verifier_eval["has_deterministic_pass"]
             )
         )
-        # Preserve every deterministic blocking finding by exact receipt finding_id (not prefix).
-        required_blocking_ids = {
-            str(item.get("finding_id") or "")
-            for item in verifier_eval["blocking_findings"]
-            if item.get("finding_id")
-        }
+        # Preserve and re-lock every deterministic blocking finding by exact receipt finding_id
+        # so an LLM echoing the same finding_id with blocking=False/P3 cannot bypass the gate.
+        fb_blocking_by_id: dict[str, dict[str, Any]] = {}
+        for item in verifier_eval["blocking_findings"]:
+            fid = str(item.get("finding_id") or "")
+            if fid:
+                fb_blocking_by_id[fid] = dict(item)
         for fb_item in fallback.get("review_findings") or []:
             fid = str(fb_item.get("finding_id") or "")
-            if fb_item.get("blocking") and (fid.startswith("acceptance-") or fid in required_blocking_ids):
-                required_blocking_ids.add(fid)
+            if fb_item.get("blocking") and (fid.startswith("acceptance-") or fid in fb_blocking_by_id):
+                fb_blocking_by_id.setdefault(fid, dict(fb_item))
+        required_blocking_ids = set(fb_blocking_by_id.keys())
 
         if ci_exonerated:
             for item in normalized_findings:
@@ -214,10 +216,21 @@ class PRReviewAgent(BaseAgent):
                     item["blocking"] = False
                     item["severity"] = "P3"
 
-        existing_ids = {item.get("finding_id") for item in normalized_findings if item.get("finding_id")}
-        for fb_item in fallback.get("review_findings") or []:
-            fid = str(fb_item.get("finding_id") or "")
-            if fid in required_blocking_ids and fid not in existing_ids:
+        existing_ids: set[str] = set()
+        for item in normalized_findings:
+            fid = str(item.get("finding_id") or "")
+            if not fid:
+                continue
+            existing_ids.add(fid)
+            if fid in fb_blocking_by_id:
+                authoritative = fb_blocking_by_id[fid]
+                item["blocking"] = True
+                item["severity"] = authoritative["severity"]
+                if not item.get("citations") and authoritative.get("citations"):
+                    item["citations"] = list(authoritative["citations"])
+
+        for fid, fb_item in fb_blocking_by_id.items():
+            if fid not in existing_ids:
                 normalized_findings.insert(0, fb_item)
                 existing_ids.add(fid)
 
@@ -227,7 +240,10 @@ class PRReviewAgent(BaseAgent):
         raw_blocking_seed = [] if ci_exonerated else merged.get("blocking_issues")
         merged["blocking_issues"] = self._blocking_issues_from_findings(raw_blocking_seed, merged["review_findings"])
 
-        if merged["blocking_issues"] and merged.get("merge_recommendation") == "建议合入":
+        if required_blocking_ids and merged.get("merge_recommendation") in {"建议合入", "暂缓"}:
+            merged["merge_recommendation"] = "修改后合入"
+            merged["recommendation_reason"] = "存在确定性验证失败或 P1 阻断项，完成修复并重新验证通过后才能放行。"
+        elif merged["blocking_issues"] and merged.get("merge_recommendation") == "建议合入":
             merged["merge_recommendation"] = "修改后合入"
             merged["recommendation_reason"] = "存在 P1/P2 审查发现，完成修复或确认后才能放行。"
         elif not merged["blocking_issues"] and merged["evidence_gaps"]:

@@ -392,6 +392,7 @@ def _build_ci_analysis_context(db: Session, run: WorkflowRun, conversation_id: U
         mode="hybrid_rerank",
         top_k=5,
         stale_policy="filter",
+        exclude_source_id=run.id,
     )
     retrieved_knowledge = [hit.model_dump(mode="json") for hit in troubleshooting.hits]
     context = {

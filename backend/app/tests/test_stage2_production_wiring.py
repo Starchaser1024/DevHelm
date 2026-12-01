@@ -237,3 +237,104 @@ async def test_pr_route_context_attaches_adapted_verification_receipt_without_du
     finally:
         db.close()
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ci_route_and_worker_exclude_self_workflow_run_and_cap_multichunk_flooding(tmp_path: Path) -> None:
+    db_file = tmp_path / "self_exclude.db"
+    engine = create_engine(f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False})
+    configure_sqlite_engine(engine)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    captured_context: dict = {}
+
+    class _CapturingCIAgent(CIDebugAgent):
+        def __init__(self) -> None:
+            super().__init__(llm=_NoopLLM())  # type: ignore[arg-type]
+
+        async def run(self, input_data: dict, context: dict, *, raise_on_rate_limit: bool = False) -> dict:
+            captured_context.update(context)
+            return await super().run(input_data, context, raise_on_rate_limit=raise_on_rate_limit)
+
+    sig = "ERROR AssertionError: Redis WATCH transaction aborted during upsert_channel"
+    long_log = ("INFO runner build step ok\n" * 1600) + f"2026-12-01T10:00:00Z {sig}\n"
+    assert len(long_log) > 36000
+
+    try:
+        with session_factory() as db:
+            repo = Repository(owner="acme", name="storage", full_name="acme/storage")
+            db.add(repo)
+            db.flush()
+
+            db.add(
+                Document(
+                    repo_id=repo.id,
+                    source_type="knowledge_file",
+                    source_id=uuid.uuid4(),
+                    title="Redis WATCH/MULTI/EXEC troubleshooting playbook",
+                    content="Wrap upsert_channel in Redis WATCH/MULTI/EXEC transaction to prevent dual claim.",
+                    meta={"error_fingerprint": scrub_log_text(sig).fingerprint, "stale": False},
+                )
+            )
+            wf_past = WorkflowRun(
+                repo_id=repo.id,
+                github_run_id=201,
+                name="past-redis-ci",
+                status="completed",
+                conclusion="failure",
+                logs_text=long_log,
+            )
+            wf_new = WorkflowRun(
+                repo_id=repo.id,
+                github_run_id=202,
+                name="current-redis-ci",
+                status="completed",
+                conclusion="failure",
+                logs_text=long_log,
+            )
+            db.add_all([wf_past, wf_new])
+            db.flush()
+
+            # Index AFTER inserting wf_new so wf_new itself has 5+ chunks in documents table.
+            index_repository_documents(db, repo.id, generate_embeddings=False, sync_vector_store=False)
+            db.commit()
+
+            wf_new_chunks = (
+                db.query(Document)
+                .filter(Document.repo_id == repo.id, Document.source_id == wf_new.id)
+                .count()
+            )
+            assert wf_new_chunks >= 5
+
+            _query, route_context, _counts = _build_ci_analysis_context(db, wf_new)
+            route_hits = route_context["retrieved_knowledge"]
+            assert route_hits
+            assert all(hit["metadata"].get("source_id") != str(wf_new.id) for hit in route_hits)
+            assert sum(1 for hit in route_hits if hit["metadata"].get("source_id") == str(wf_past.id)) <= 1
+            assert any(hit["title"] == "Redis WATCH/MULTI/EXEC troubleshooting playbook" for hit in route_hits)
+
+            job = BackgroundJob(
+                repo_id=repo.id,
+                workflow_run_id=wf_new.id,
+                job_type="ci_failure_triage",
+                status=JobStatus.QUEUED,
+                payload_json={"workflow_name": wf_new.name, "inline_logs_text": long_log},
+            )
+            db.add(job)
+            db.commit()
+            wf_new_id_str = str(wf_new.id)
+            wf_past_id_str = str(wf_past.id)
+
+        worker = StatelessWorker(
+            session_factory=session_factory,
+            singleflight_enabled=False,
+            ci_agent_factory=_CapturingCIAgent,
+        )
+        assert await worker.drain_once() == 1
+        worker_hits = captured_context.get("retrieved_knowledge") or []
+        assert worker_hits
+        assert all(hit["metadata"].get("source_id") != wf_new_id_str for hit in worker_hits)
+        assert sum(1 for hit in worker_hits if hit["metadata"].get("source_id") == wf_past_id_str) <= 1
+        assert any(hit["title"] == "Redis WATCH/MULTI/EXEC troubleshooting playbook" for hit in worker_hits)
+    finally:
+        engine.dispose()
