@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.models import BackgroundJob, JobStatus, Repository, WebhookDelivery, WorkflowRun
+from app.services.fencing import advance_pr_head_and_supersede
 from app.services.object_storage import ColdHotLogResult, LogObjectStore, store_ci_log_cold_hot
 
 SUPPORTED_WEBHOOK_EVENTS = frozenset(
@@ -276,8 +277,9 @@ def ingest_webhook_delivery(
 
     fencing_token: int | None = None
     superseded_jobs = 0
-    if fencing_hook is not None and pr_number is not None and head_sha:
-        decision = fencing_hook(db, repo_id=repo.id, pr_number=pr_number, head_sha=head_sha)
+    effective_fencing_hook = advance_pr_head_and_supersede if fencing_hook is None else fencing_hook
+    if effective_fencing_hook is not None and pr_number is not None and head_sha:
+        decision = effective_fencing_hook(db, repo_id=repo.id, pr_number=pr_number, head_sha=head_sha)
         fencing_token = decision.fencing_token
         superseded_jobs = decision.superseded_jobs
 

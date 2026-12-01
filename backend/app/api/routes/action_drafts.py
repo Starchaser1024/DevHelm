@@ -9,6 +9,7 @@ from app.core.security import decrypt_token
 from app.db.models import ActionDraft, AuditLog, Issue, PullRequest, Repository, User
 from app.db.session import get_db
 from app.schemas.action_drafts import ActionDraftConfirmResponse, ActionDraftCreateRequest, ActionDraftResponse, AuditLogResponse
+from app.services.fencing import StaleFencingError, assert_fencing_current
 from app.services.github.client import GitHubClient
 from app.services.permissions import require_permission, write_audit_log
 
@@ -71,6 +72,20 @@ async def create_action_draft(
     repo = db.get(Repository, payload.repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="未找到仓库")
+    raw_pr_number = (payload.metadata or {}).get("pr_number")
+    pr_number = int(raw_pr_number) if raw_pr_number is not None else None
+    if pr_number is not None and payload.head_sha and payload.fencing_token is not None:
+        try:
+            assert_fencing_current(
+                db,
+                repo_id=payload.repo_id,
+                pr_number=pr_number,
+                head_sha=payload.head_sha,
+                fencing_token=payload.fencing_token,
+                lock_row=True,
+            )
+        except StaleFencingError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     draft = ActionDraft(
         repo_id=payload.repo_id,
         draft_type=payload.draft_type,
@@ -79,6 +94,8 @@ async def create_action_draft(
         title=payload.title,
         content=payload.content,
         risk_level=payload.risk_level,
+        head_sha=payload.head_sha,
+        fencing_token=payload.fencing_token,
         created_by=user.id,
         meta=payload.metadata,
     )
