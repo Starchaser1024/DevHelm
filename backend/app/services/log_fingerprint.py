@@ -22,6 +22,7 @@ _LOOPBACK_PORT_RE = re.compile(r"\b(127\.0\.0\.1|localhost):\d{2,5}\b")
 _DURATION_RE = re.compile(r"(?i)\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|us|µs)\b")
 _LONG_HEX_RE = re.compile(r"\b[0-9a-f]{12,64}\b")
 _WHITESPACE_RE = re.compile(r"\s+")
+_LEADING_TIMESTAMP_RE = re.compile(r"^(?:(?:<TS>|<TIME>)\s*)+")
 
 _ERROR_SIGNALS = (
     "traceback",
@@ -30,6 +31,14 @@ _ERROR_SIGNALS = (
     "failed",
     "failure",
     "assertionerror",
+    "attributeerror",
+    "valueerror",
+    "keyerror",
+    "jsondecodeerror",
+    "undefined behavior",
+    "shift exponent",
+    "static_assert",
+    "segmentation fault",
     "fatal",
     "panic",
     "econnrefused",
@@ -74,7 +83,8 @@ def normalize_log_line(line: str) -> str:
     cleaned = _PR_REF_RE.sub("<PR>", cleaned)
     cleaned = _DURATION_RE.sub("<DUR>", cleaned)
     cleaned = _LONG_HEX_RE.sub("<HEX>", cleaned)
-    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    return _LEADING_TIMESTAMP_RE.sub("", cleaned).strip()
 
 
 def _is_error_signal(normalized_line: str) -> bool:
