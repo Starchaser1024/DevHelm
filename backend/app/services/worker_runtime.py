@@ -20,6 +20,7 @@ from app.services.job_queue import FairJobQueue
 from app.services.log_fingerprint import scrub_log_text
 from app.services.object_storage import LogObjectStore, get_default_object_store
 from app.services.rag.troubleshooting_retrieval import search_troubleshooting_db
+from app.services.rsi.policy_store import resolve_runtime_policy
 from app.services.rate_limiter import CircuitOpenError, UpstreamRateLimitError
 from app.services.singleflight import (
     acquire_or_join_singleflight,
@@ -356,14 +357,26 @@ class StatelessWorker:
         exclude_source_id: uuid.UUID | None = None,
     ) -> list[dict[str, Any]]:
         with self.session_factory() as db:
+            _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+                db,
+                repo_id=repo_id,
+                routing_key=f"ci:{exclude_source_id or title}",
+            )
+            ret_cfg = runtime_policy.retrieval
             result = search_troubleshooting_db(
                 db,
                 repo_id,
                 raw_log,
                 title=title,
-                mode="hybrid_rerank",
-                top_k=5,
-                stale_policy="filter",
+                mode=ret_cfg.mode,
+                top_k=ret_cfg.top_k,
+                stale_policy=ret_cfg.stale_policy,
+                rrf_k=ret_cfg.rrf_k,
+                rrf_weight_fingerprint=ret_cfg.rrf_weight_fingerprint,
+                rrf_weight_bm25=ret_cfg.rrf_weight_bm25,
+                rrf_weight_vector=ret_cfg.rrf_weight_vector,
+                stale_score_multiplier=ret_cfg.stale_score_multiplier,
+                fingerprint_match_bonus=ret_cfg.fingerprint_match_bonus,
                 exclude_source_id=exclude_source_id,
             )
             return [hit.model_dump(mode="json") for hit in result.hits]

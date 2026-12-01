@@ -18,6 +18,7 @@ from app.api.routes import (
     issues,
     jobs,
     knowledge,
+    policies,
     project_index,
     pull_requests,
     rag,
@@ -108,6 +109,7 @@ def create_app() -> FastAPI:
     app.include_router(rag.router, prefix="/api/rag", tags=["rag"])
     app.include_router(code_graph.router, prefix="/api", tags=["code_graph"])
     app.include_router(evaluations.router, prefix="/api/evals", tags=["evaluations"])
+    app.include_router(policies.router, prefix="/api/policies", tags=["policies"])
     app.include_router(webhooks.router, prefix="/api/webhooks", tags=["webhooks"])
     app.include_router(jobs.router, prefix="/api/jobs", tags=["jobs"])
 

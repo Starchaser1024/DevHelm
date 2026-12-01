@@ -248,10 +248,10 @@ class PolicyVersionResponse(BaseModel):
 
 class ActivePolicyResolutionResponse(BaseModel):
     scope_key: str
-    active_policy: PolicyVersionResponse
+    active_policy: PolicyVersionResponse | None = None
     canary_policy: PolicyVersionResponse | None = None
-    resolved_policy_id: UUID
-    resolved_source: Literal["active", "canary"]
+    resolved_policy_id: UUID | None = None
+    resolved_source: Literal["active", "canary", "default"]
     resolved_policy: PolicyConfig
 
 
