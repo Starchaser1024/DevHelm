@@ -57,7 +57,6 @@ def upgrade() -> None:
         sa.Column("received_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.ForeignKeyConstraint(["repo_id"], ["repositories.id"]),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("delivery_id"),
     )
     op.create_index(op.f("ix_webhook_deliveries_delivery_id"), "webhook_deliveries", ["delivery_id"], unique=True)
     op.create_index(op.f("ix_webhook_deliveries_repo_id"), "webhook_deliveries", ["repo_id"], unique=False)
@@ -70,6 +69,7 @@ def upgrade() -> None:
         sa.Column("pr_number", sa.Integer(), nullable=False),
         sa.Column("latest_head_sha", sa.String(length=120), nullable=False),
         sa.Column("fencing_token", sa.BigInteger(), nullable=False, server_default="1"),
+        sa.Column("seen_shas", sa.JSON(), nullable=False, server_default="[]"),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.ForeignKeyConstraint(["repo_id"], ["repositories.id"]),
         sa.PrimaryKeyConstraint("id"),

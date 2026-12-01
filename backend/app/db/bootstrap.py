@@ -38,6 +38,9 @@ _LEGACY_COLUMN_PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
         ("head_sha", "VARCHAR(120)"),
         ("fencing_token", "BIGINT"),
     ),
+    "pr_head_states": (
+        ("seen_shas", "JSON"),
+    ),
     "code_symbols": (
         ("pr_id", "UUID"),
         ("pr_number", "INTEGER"),

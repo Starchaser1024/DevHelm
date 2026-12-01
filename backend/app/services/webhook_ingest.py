@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.models import BackgroundJob, JobStatus, Repository, WebhookDelivery, WorkflowRun
-from app.services.fencing import advance_pr_head_and_supersede
+from app.services.fencing import advance_pr_head_and_supersede, parse_optional_int
 from app.services.object_storage import ColdHotLogResult, LogObjectStore, store_ci_log_cold_hot
 
 SUPPORTED_WEBHOOK_EVENTS = frozenset(
@@ -101,27 +101,43 @@ def extract_pr_and_sha(event_type: str, payload: dict[str, Any]) -> tuple[int | 
 
     if event_type == "pull_request":
         pr_obj = payload.get("pull_request") or {}
-        raw_num = payload.get("number") or pr_obj.get("number")
-        pr_number = int(raw_num) if raw_num is not None else None
+        raw_num = payload.get("number") if payload.get("number") is not None else pr_obj.get("number")
+        pr_number = parse_optional_int(raw_num)
         head = pr_obj.get("head") or {}
         raw_sha = head.get("sha") or payload.get("head_sha")
         head_sha = str(raw_sha).strip() if raw_sha else None
     elif event_type in {"workflow_run", "check_suite", "check_run"}:
         container = payload.get(event_type) or {}
         prs = container.get("pull_requests") or payload.get("pull_requests") or []
-        if prs and isinstance(prs, list) and isinstance(prs[0], dict) and prs[0].get("number") is not None:
-            pr_number = int(prs[0]["number"])
-        elif payload.get("pr_number") is not None:
-            pr_number = int(payload["pr_number"])
+        if prs and isinstance(prs, list) and isinstance(prs[0], dict):
+            pr_number = parse_optional_int(prs[0].get("number"))
+        if pr_number is None:
+            pr_number = parse_optional_int(payload.get("pr_number"))
         raw_sha = container.get("head_sha") or payload.get("head_sha")
         head_sha = str(raw_sha).strip() if raw_sha else None
     elif event_type == "push":
         raw_sha = payload.get("after") or payload.get("head_sha")
         head_sha = str(raw_sha).strip() if raw_sha else None
-        if payload.get("pr_number") is not None:
-            pr_number = int(payload["pr_number"])
+        pr_number = parse_optional_int(payload.get("pr_number"))
 
     return pr_number, head_sha or None
+
+
+def is_authoritative_head_event(event_type: str, payload: dict[str, Any]) -> bool:
+    if event_type == "push":
+        return True
+    if event_type == "pull_request":
+        action = str(payload.get("action") or "").strip().lower()
+        return action in {"", "opened", "synchronize", "reopened"}
+    return False
+
+
+def is_cancelled_ci_event(event_type: str, payload: dict[str, Any]) -> bool:
+    if event_type not in {"workflow_run", "check_suite", "check_run"}:
+        return False
+    container = payload.get(event_type) or {}
+    conclusion = str(container.get("conclusion") or payload.get("conclusion") or "").strip().lower()
+    return conclusion == "cancelled"
 
 
 def extract_ci_log_text(payload: dict[str, Any]) -> str | None:
@@ -278,11 +294,26 @@ def ingest_webhook_delivery(
 
     fencing_token: int | None = None
     superseded_jobs = 0
+    stale_incoming = False
+    latest_sha_on_stale: str | None = None
     effective_fencing_hook = advance_pr_head_and_supersede if fencing_hook is None else fencing_hook
     if effective_fencing_hook is not None and pr_number is not None and head_sha:
-        decision = effective_fencing_hook(db, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)
+        if fencing_hook is None:
+            decision = effective_fencing_hook(
+                db,
+                repo_id=repo_id,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                authoritative=is_authoritative_head_event(event_type, payload),
+                cancelled=is_cancelled_ci_event(event_type, payload),
+            )
+        else:
+            decision = effective_fencing_hook(db, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)
         fencing_token = decision.fencing_token
         superseded_jobs = decision.superseded_jobs
+        stale_incoming = bool(getattr(decision, "stale_incoming", False))
+        if stale_incoming:
+            latest_sha_on_stale = getattr(decision, "head_sha", None)
 
     workflow_run_id: uuid.UUID | None = None
     if job_type == "ci_failure_triage":
@@ -327,6 +358,7 @@ def ingest_webhook_delivery(
         job_payload["conclusion"] = wf.get("conclusion") or "failure"
         job_payload["jobs"] = wf.get("jobs") if isinstance(wf.get("jobs"), list) else []
 
+    now = datetime.now(timezone.utc)
     job = BackgroundJob(
         id=job_id,
         repo_id=repo_id,
@@ -336,11 +368,19 @@ def ingest_webhook_delivery(
         head_sha=head_sha,
         fencing_token=fencing_token,
         workflow_run_id=workflow_run_id,
-        status=JobStatus.QUEUED,
+        status=JobStatus.SUPERSEDED if stale_incoming else JobStatus.QUEUED,
         max_attempts=settings.worker_max_attempts,
         log_object_key=log_result.object_key,
         payload_json=job_payload,
+        completed_at=now if stale_incoming else None,
+        last_error=(
+            f"Stale or cancelled incoming head_sha {head_sha} (current head: {latest_sha_on_stale})"
+            if stale_incoming
+            else None
+        ),
     )
+    if stale_incoming:
+        delivery.status = "superseded"
     db.add(job)
     db.commit()
 
@@ -349,7 +389,7 @@ def ingest_webhook_delivery(
         duplicate=False,
         delivery_id=delivery_id,
         event=event_type,
-        action="enqueued",
+        action="superseded_stale" if stale_incoming else "enqueued",
         repo_id=str(repo_id),
         job_id=str(job.id),
         workflow_run_id=str(workflow_run_id) if workflow_run_id else None,

@@ -614,6 +614,7 @@ class PRHeadState(Base):
     pr_number: Mapped[int] = mapped_column(Integer, index=True)
     latest_head_sha: Mapped[str] = mapped_column(String(120), index=True)
     fencing_token: Mapped[int] = mapped_column(BigInteger, default=1)
+    seen_shas: Mapped[list[str]] = mapped_column(JSON, default=list)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), index=True
     )

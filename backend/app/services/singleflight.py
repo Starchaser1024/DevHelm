@@ -17,7 +17,7 @@ from app.db.models import (
     SingleflightRole,
     SingleflightStatus,
 )
-from app.services.fencing import persist_fenced_job_outcome
+from app.services.fencing import build_ci_action_draft_fields, persist_fenced_job_outcome
 
 
 @dataclass(frozen=True)
@@ -54,11 +54,14 @@ def acquire_or_join_singleflight(
     fingerprint: str,
     canonical_signature: str,
     window_seconds: int | None = None,
+    worker_id: str | None = None,
 ) -> SingleflightAcquisition:
     window_sec = max(1, int(window_seconds if window_seconds is not None else settings.singleflight_window_seconds))
     now = datetime.now(timezone.utc)
     bucket = int(now.timestamp()) // window_sec
     expires_at = now + timedelta(seconds=window_sec)
+    claim_owner = worker_id or job.worker_id or f"sf-worker-{job.id.hex[:8]}"
+    lease_expiry = now + timedelta(seconds=max(1.0, float(settings.worker_lease_ttl_seconds)))
 
     for _attempt in range(3):
         query = (
@@ -170,7 +173,12 @@ def acquire_or_join_singleflight(
                     BackgroundJob.status == JobStatus.WAITING_SINGLEFLIGHT,
                 )
                 .update(
-                    {BackgroundJob.status: JobStatus.RUNNING},
+                    {
+                        BackgroundJob.status: JobStatus.RUNNING,
+                        BackgroundJob.worker_id: claim_owner,
+                        BackgroundJob.lease_expires_at: lease_expiry,
+                        BackgroundJob.heartbeat_at: now,
+                    },
                     synchronize_session=False,
                 )
             )
@@ -203,6 +211,7 @@ def complete_singleflight_leader_and_fanout(
     create_draft: bool = False,
     draft_title: str = "",
     draft_content: str = "",
+    leader_worker_id: str | None = None,
 ) -> FanoutOutcome:
     now = datetime.now(timezone.utc)
     group = db.get(SingleflightGroup, group_id)
@@ -213,6 +222,7 @@ def complete_singleflight_leader_and_fanout(
         group.completed_at = now
         db.commit()
 
+    leader_title, leader_content = build_ci_action_draft_fields(leader_job, result_json)
     leader_analysis, _leader_draft = persist_fenced_job_outcome(
         db,
         job=leader_job,
@@ -220,8 +230,9 @@ def complete_singleflight_leader_and_fanout(
         model_name=model_name,
         analysis_type=analysis_type,
         create_draft=create_draft,
-        draft_title=draft_title,
-        draft_content=draft_content,
+        draft_title=draft_title or leader_title,
+        draft_content=draft_content or leader_content,
+        expected_worker_id=leader_worker_id,
     )
 
     waiting_followers = (
@@ -234,23 +245,34 @@ def complete_singleflight_leader_and_fanout(
         .all()
     )
 
+    fanout_owner = f"sf-fanout-{group_id.hex[:8]}"
+    lease_expiry = now + timedelta(seconds=max(1.0, float(settings.worker_lease_ttl_seconds)))
     followers_completed = 0
     followers_superseded = 0
     for follower in waiting_followers:
-        # Claim each waiting follower via CAS so concurrent zombie-reaper sweeps cannot
-        # double-fanout or double-count saved_llm_calls.
+        # Claim each waiting follower via CAS with a bounded lease so concurrent reaper sweeps
+        # cannot double-fanout and a mid-fanout SIGKILL never leaves an infinite-lease running row.
         claimed = (
             db.query(BackgroundJob)
             .filter(
                 BackgroundJob.id == follower.id,
                 BackgroundJob.status == JobStatus.WAITING_SINGLEFLIGHT,
             )
-            .update({BackgroundJob.status: JobStatus.RUNNING}, synchronize_session=False)
+            .update(
+                {
+                    BackgroundJob.status: JobStatus.RUNNING,
+                    BackgroundJob.worker_id: fanout_owner,
+                    BackgroundJob.lease_expires_at: lease_expiry,
+                    BackgroundJob.heartbeat_at: now,
+                },
+                synchronize_session=False,
+            )
         )
         db.commit()
         if claimed != 1:
             continue
         follower_create_draft = bool((follower.payload_json or {}).get("create_action_draft", create_draft))
+        f_title, f_content = build_ci_action_draft_fields(follower, result_json)
         analysis, _draft = persist_fenced_job_outcome(
             db,
             job=follower,
@@ -258,8 +280,9 @@ def complete_singleflight_leader_and_fanout(
             model_name=model_name,
             analysis_type=analysis_type,
             create_draft=follower_create_draft,
-            draft_title=draft_title,
-            draft_content=draft_content,
+            draft_title=f_title,
+            draft_content=f_content,
+            expected_worker_id=fanout_owner,
         )
         if analysis is not None:
             followers_completed += 1

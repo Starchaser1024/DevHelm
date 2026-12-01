@@ -10,9 +10,15 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.models import BackgroundJob, JobStatus, SingleflightGroup, SingleflightRole, SingleflightStatus
-from app.services.fencing import persist_fenced_job_outcome
+from app.services.fencing import build_ci_action_draft_fields, persist_fenced_job_outcome
 from app.services.singleflight import fail_singleflight_leader_and_release_followers
 from app.services.sse_stream import append_stream_event
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -204,7 +210,8 @@ class FairJobQueue:
         moved_to_dlq = 0
         released_followers = 0
 
-        # Sweep any WAITING_SINGLEFLIGHT followers whose group already completed or failed.
+        # Sweep WAITING_SINGLEFLIGHT followers whose group completed, failed, expired,
+        # or lost its leader to a terminal state (e.g. PR SHA supersede / cancellation).
         stranded_followers = (
             db.query(BackgroundJob)
             .filter(
@@ -214,6 +221,7 @@ class FairJobQueue:
             .limit(100)
             .all()
         )
+        reaper_lease_expiry = now + timedelta(seconds=max(1.0, float(settings.worker_lease_ttl_seconds)))
         for follower in stranded_followers:
             group = db.get(SingleflightGroup, follower.singleflight_group_id)
             if group is None or group.status == SingleflightStatus.FAILED:
@@ -223,24 +231,52 @@ class FairJobQueue:
                 follower.available_at = now
                 db.commit()
                 released_followers += 1
+            elif group.status == SingleflightStatus.RUNNING:
+                leader = db.get(BackgroundJob, group.leader_job_id) if group.leader_job_id else None
+                leader_dead = leader is None or leader.status in {
+                    JobStatus.SUPERSEDED,
+                    JobStatus.CANCELLED,
+                    JobStatus.DLQ,
+                    JobStatus.COMPLETED,
+                }
+                if leader_dead or _as_utc(group.expires_at) <= now:
+                    released_followers += fail_singleflight_leader_and_release_followers(
+                        db,
+                        group_id=group.id,
+                        error_message="Singleflight leader terminated or window expired",
+                    )
             elif group.status == SingleflightStatus.COMPLETED and group.result_json is not None:
+                reaper_owner = f"sf-reaper-{group.id.hex[:8]}"
                 claimed = (
                     db.query(BackgroundJob)
                     .filter(
                         BackgroundJob.id == follower.id,
                         BackgroundJob.status == JobStatus.WAITING_SINGLEFLIGHT,
                     )
-                    .update({BackgroundJob.status: JobStatus.RUNNING}, synchronize_session=False)
+                    .update(
+                        {
+                            BackgroundJob.status: JobStatus.RUNNING,
+                            BackgroundJob.worker_id: reaper_owner,
+                            BackgroundJob.lease_expires_at: reaper_lease_expiry,
+                            BackgroundJob.heartbeat_at: now,
+                        },
+                        synchronize_session=False,
+                    )
                 )
                 db.commit()
                 if claimed != 1:
                     continue
+                result_copy = dict(group.result_json)
+                f_title, f_content = build_ci_action_draft_fields(follower, result_copy)
                 analysis, _draft = persist_fenced_job_outcome(
                     db,
                     job=follower,
-                    result_json=dict(group.result_json),
+                    result_json=result_copy,
                     model_name=group.model_name,
                     create_draft=bool((follower.payload_json or {}).get("create_action_draft", False)),
+                    draft_title=f_title,
+                    draft_content=f_content,
+                    expected_worker_id=reaper_owner,
                 )
                 if analysis is not None:
                     db.query(SingleflightGroup).filter(SingleflightGroup.id == group.id).update(
@@ -340,20 +376,36 @@ class FairJobQueue:
     ) -> str:
         now = datetime.now(timezone.utc)
         job = db.get(BackgroundJob, job_id)
-        if job is None or job.status in {JobStatus.SUPERSEDED, JobStatus.COMPLETED, JobStatus.CANCELLED}:
-            return job.status if job is not None else "missing"
+        if job is None:
+            return "missing"
+        if job.status != JobStatus.RUNNING or job.worker_id != worker_id:
+            # Ignore stale failures from zombie workers whose lease was already reclaimed or superseded.
+            return "lease_lost"
 
         if int(job.attempts) < int(job.max_attempts):
-            delay = (
-                float(retry_after_seconds)
-                if retry_after_seconds is not None
-                else settings.upstream_backoff_base_seconds * (2 ** max(0, int(job.attempts) - 1))
+            exp_delay = settings.upstream_backoff_base_seconds * (2 ** max(0, int(job.attempts) - 1))
+            delay = max(float(retry_after_seconds or 0.0), exp_delay, 0.05)
+            updated = (
+                db.query(BackgroundJob)
+                .filter(
+                    BackgroundJob.id == job.id,
+                    BackgroundJob.status == JobStatus.RUNNING,
+                    BackgroundJob.worker_id == worker_id,
+                )
+                .update(
+                    {
+                        BackgroundJob.status: JobStatus.QUEUED,
+                        BackgroundJob.worker_id: None,
+                        BackgroundJob.lease_expires_at: None,
+                        BackgroundJob.available_at: now + timedelta(seconds=delay),
+                        BackgroundJob.last_error: error_message[:1000],
+                    },
+                    synchronize_session=False,
+                )
             )
-            job.status = JobStatus.QUEUED
-            job.worker_id = None
-            job.lease_expires_at = None
-            job.available_at = now + timedelta(seconds=max(0.05, delay))
-            job.last_error = error_message[:1000]
+            if updated != 1:
+                db.rollback()
+                return "lease_lost"
             append_stream_event(
                 db,
                 stream_key=f"job:{job.id}",
@@ -363,7 +415,7 @@ class FairJobQueue:
                     "worker_id": worker_id,
                     "attempts": int(job.attempts),
                     "max_attempts": int(job.max_attempts),
-                    "retry_delay_seconds": round(max(0.05, delay), 3),
+                    "retry_delay_seconds": round(delay, 3),
                     "error": error_message[:300],
                 },
                 commit=False,
@@ -372,12 +424,28 @@ class FairJobQueue:
             return JobStatus.QUEUED
 
         reason = f"Exhausted {job.attempts}/{job.max_attempts} attempts: {error_message[:600]}"
-        job.status = JobStatus.DLQ
-        job.worker_id = None
-        job.lease_expires_at = None
-        job.completed_at = now
-        job.last_error = error_message[:1000]
-        job.dlq_reason = reason
+        updated = (
+            db.query(BackgroundJob)
+            .filter(
+                BackgroundJob.id == job.id,
+                BackgroundJob.status == JobStatus.RUNNING,
+                BackgroundJob.worker_id == worker_id,
+            )
+            .update(
+                {
+                    BackgroundJob.status: JobStatus.DLQ,
+                    BackgroundJob.worker_id: None,
+                    BackgroundJob.lease_expires_at: None,
+                    BackgroundJob.completed_at: now,
+                    BackgroundJob.last_error: error_message[:1000],
+                    BackgroundJob.dlq_reason: reason,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated != 1:
+            db.rollback()
+            return "lease_lost"
         append_stream_event(
             db,
             stream_key=f"job:{job.id}",

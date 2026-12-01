@@ -15,7 +15,7 @@ from app.core.config import settings
 from app.db.models import BackgroundJob, JobStatus, SingleflightRole, WorkflowRun
 from app.db.session import SessionLocal
 from app.services.agents.ci_debug_agent import CIDebugAgent
-from app.services.fencing import persist_fenced_job_outcome
+from app.services.fencing import build_ci_action_draft_fields, persist_fenced_job_outcome
 from app.services.job_queue import FairJobQueue
 from app.services.log_fingerprint import scrub_log_text
 from app.services.object_storage import LogObjectStore, get_default_object_store
@@ -23,6 +23,7 @@ from app.services.rate_limiter import CircuitOpenError, UpstreamRateLimitError
 from app.services.singleflight import (
     acquire_or_join_singleflight,
     complete_singleflight_leader_and_fanout,
+    fail_singleflight_leader_and_release_followers,
 )
 from app.services.sse_stream import append_stream_event
 
@@ -286,6 +287,8 @@ class StatelessWorker:
             )
 
         if lease_lost.is_set():
+            if sf_role == SingleflightRole.LEADER and sf_group_id is not None:
+                await asyncio.to_thread(self._release_aborted_leader_sync, sf_group_id)
             return
 
         agent = self.ci_agent_factory()
@@ -308,10 +311,9 @@ class StatelessWorker:
         result["error_fingerprint"] = scrubbed.fingerprint
 
         if lease_lost.is_set():
+            if sf_role == SingleflightRole.LEADER and sf_group_id is not None:
+                await asyncio.to_thread(self._release_aborted_leader_sync, sf_group_id)
             return
-
-        draft_title = f"CI Triage: {wf_input['name']} ({str(snapshot.get('head_sha') or '')[:8]})"
-        draft_content = str(result.get("root_cause") or result.get("failure_summary") or "")
 
         if sf_role == SingleflightRole.LEADER and sf_group_id is not None:
             await asyncio.to_thread(
@@ -321,8 +323,6 @@ class StatelessWorker:
                 result,
                 agent.llm.model,
                 create_draft,
-                draft_title,
-                draft_content,
             )
         else:
             await asyncio.to_thread(
@@ -332,8 +332,14 @@ class StatelessWorker:
                 agent.llm.model,
                 create_draft,
                 "standalone",
-                draft_title,
-                draft_content,
+            )
+
+    def _release_aborted_leader_sync(self, group_id: uuid.UUID) -> None:
+        with self.session_factory() as db:
+            fail_singleflight_leader_and_release_followers(
+                db,
+                group_id=group_id,
+                error_message=f"Leader worker {self.worker_id} lost lease before completion",
             )
 
     def _coordinate_singleflight_sync(
@@ -345,7 +351,7 @@ class StatelessWorker:
     ):
         with self.session_factory() as db:
             job = db.get(BackgroundJob, job_id)
-            if job is None or job.status != JobStatus.RUNNING:
+            if job is None or job.status != JobStatus.RUNNING or job.worker_id != self.worker_id:
                 return None
             if workflow_run_id is not None:
                 run = db.get(WorkflowRun, workflow_run_id)
@@ -357,6 +363,7 @@ class StatelessWorker:
                 fingerprint=fingerprint,
                 canonical_signature=canonical_signature,
                 window_seconds=self.singleflight_window_seconds,
+                worker_id=self.worker_id,
             )
 
     def _record_fingerprint_standalone_sync(
@@ -383,8 +390,6 @@ class StatelessWorker:
         result: dict[str, Any],
         model_name: str | None,
         create_draft: bool,
-        draft_title: str,
-        draft_content: str,
     ) -> None:
         with self.session_factory() as db:
             leader = db.get(BackgroundJob, job_id)
@@ -397,8 +402,7 @@ class StatelessWorker:
                 result_json=result,
                 model_name=model_name,
                 create_draft=create_draft,
-                draft_title=draft_title,
-                draft_content=draft_content,
+                leader_worker_id=self.worker_id,
             )
 
     def _finish_standalone_sync(
@@ -408,13 +412,12 @@ class StatelessWorker:
         model_name: str | None,
         create_draft: bool,
         mode: str,
-        draft_title: str = "",
-        draft_content: str = "",
     ) -> None:
         with self.session_factory() as db:
             job = db.get(BackgroundJob, job_id)
             if job is None:
                 return
+            draft_title, draft_content = build_ci_action_draft_fields(job, result)
             persist_fenced_job_outcome(
                 db,
                 job=job,
@@ -423,6 +426,7 @@ class StatelessWorker:
                 create_draft=create_draft,
                 draft_title=draft_title,
                 draft_content=draft_content,
+                expected_worker_id=self.worker_id,
             )
 
     async def _handle_generic_job(self, snapshot: dict[str, Any]) -> None:
