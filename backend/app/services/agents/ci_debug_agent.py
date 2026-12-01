@@ -33,7 +33,10 @@ class CIDebugAgent(BaseAgent):
             llm_output = await self.llm.chat_json(CI_DEBUG_PROMPT, payload)
         if llm_output:
             try:
-                return CIDebugOutput.model_validate(self._merge_with_fallback(llm_output, fallback)).model_dump()
+                receipts = self._parse_receipts(context)
+                return CIDebugOutput.model_validate(
+                    self._merge_with_fallback(llm_output, fallback, receipts=receipts)
+                ).model_dump()
             except Exception:
                 pass
         return fallback
@@ -114,7 +117,13 @@ class CIDebugAgent(BaseAgent):
             confidence=self._estimate_confidence(first_error, failed_jobs, related_files, context, receipts=receipts),
         ).model_dump()
 
-    def _merge_with_fallback(self, output: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    def _merge_with_fallback(
+        self,
+        output: dict[str, Any],
+        fallback: dict[str, Any],
+        *,
+        receipts: list[VerificationReceipt] | None = None,
+    ) -> dict[str, Any]:
         merged = {**fallback, **output}
         for key in ["plan", "executed_steps", "possible_causes", "fix_steps", "debug_steps", "related_files"]:
             if not merged.get(key):
@@ -126,6 +135,11 @@ class CIDebugAgent(BaseAgent):
             merged["failure_type"] = fallback["failure_type"]
         if not merged.get("first_error"):
             merged["first_error"] = fallback["first_error"]
+        # Deterministic verification receipts are authoritative for merge blocking;
+        # an LLM cannot override a confirmed P1 failure or flip an exonerated failure to blocking.
+        if receipts:
+            merged["is_merge_blocking"] = fallback["is_merge_blocking"]
+            merged["blocking_reason"] = fallback["blocking_reason"]
         return merged
 
     def _classify_failure(self, logs: str) -> str:

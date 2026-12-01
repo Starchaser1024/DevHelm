@@ -171,3 +171,134 @@ async def test_pr_review_marks_local_sandbox_pass_after_failed_ci_with_accurate_
     validated = PRReviewOutput.model_validate(output)
     assert not validated.blocking_findings
     assert any(gap.category == "ci_pending_after_local_pass" for gap in validated.evidence_gaps)
+
+
+class _StubLLM:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    async def chat_json(self, system_prompt: str, user_payload: dict) -> dict:
+        return dict(self._payload)
+
+
+@pytest.mark.asyncio
+async def test_online_llm_cannot_override_ci_debug_deterministic_receipts() -> None:
+    verifier = SandboxCommandVerifier()
+    pre_existing = verifier.verify(
+        SandboxCommandSpec(
+            name="preexisting-lock",
+            staged_files={"fail.py": "raise RuntimeError('base failure')\n"},
+            baseline_command=[sys.executable, "fail.py"],
+            candidate_command=[sys.executable, "fail.py"],
+        )
+    )
+    regression = verifier.verify(
+        SandboxCommandSpec(
+            name="regression-lock",
+            staged_files={"ok.py": "assert True\n", "bad.py": "raise AssertionError('regressed')\n"},
+            baseline_command=[sys.executable, "ok.py"],
+            candidate_command=[sys.executable, "bad.py"],
+        )
+    )
+    wf = {
+        "name": "ci",
+        "status": "completed",
+        "conclusion": "failure",
+        "jobs": [{"name": "pytest", "conclusion": "failure", "steps": []}],
+        "logs_text": "FAILED test_x.py - AssertionError",
+    }
+
+    aggressive_agent = CIDebugAgent(
+        llm=_StubLLM({"is_merge_blocking": True, "blocking_reason": "LLM says block"})  # type: ignore[arg-type]
+    )
+    res_pre = await aggressive_agent.run(wf, {"verification_receipt": pre_existing.model_dump()})
+    assert res_pre["is_merge_blocking"] is False
+
+    lenient_agent = CIDebugAgent(
+        llm=_StubLLM({"is_merge_blocking": False, "blocking_reason": "LLM says ignore"})  # type: ignore[arg-type]
+    )
+    res_reg = await lenient_agent.run(wf, {"verification_receipt": regression.model_dump()})
+    assert res_reg["is_merge_blocking"] is True
+
+
+@pytest.mark.asyncio
+async def test_online_llm_respects_exonerated_ci_and_custom_receipt_finding_id() -> None:
+    verifier = SandboxCommandVerifier()
+    pre_existing = verifier.verify(
+        SandboxCommandSpec(
+            name="preexisting-pr",
+            staged_files={"fail.py": "raise RuntimeError('base broken')\n"},
+            baseline_command=[sys.executable, "fail.py"],
+            candidate_command=[sys.executable, "fail.py"],
+        )
+    )
+    aggressive_pr_llm = _StubLLM(
+        {
+            "merge_recommendation": "修改后合入",
+            "recommendation_reason": "CI failed",
+            "review_findings": [
+                {
+                    "finding_id": "llm-ci-1",
+                    "severity": "P1",
+                    "title": "失败 CI 阻塞合并",
+                    "evidence": "upstream-ci failed",
+                    "required_action": "fix ci",
+                    "blocking": True,
+                    "citations": [{"source_type": "ci", "title": "CI", "locator": "ci:ci-9", "snippet": "ERROR fail"}],
+                }
+            ],
+            "blocking_issues": ["失败 CI 阻塞合并"],
+        }
+    )
+    out_exonerated = await PRReviewAgent(llm=aggressive_pr_llm).run(  # type: ignore[arg-type]
+        _sample_pr(),
+        {
+            "ci_summary": {
+                "recent_runs": 1,
+                "failed_runs": 1,
+                "failed": [{"run_id": "ci-9", "name": "upstream-ci", "conclusion": "failure", "logs_text": "ERROR fail"}],
+            },
+            "verification_receipts": [pre_existing.model_dump()],
+        },
+    )
+    validated_ex = PRReviewOutput.model_validate(out_exonerated)
+    assert not validated_ex.blocking_findings
+    assert validated_ex.merge_recommendation == "暂缓"
+
+    regression = verifier.verify(
+        SandboxCommandSpec(
+            name="custom-id-reg",
+            staged_files={"ok.py": "assert True\n", "bad.py": "raise AssertionError('broken')\n"},
+            baseline_command=[sys.executable, "ok.py"],
+            candidate_command=[sys.executable, "bad.py"],
+        )
+    )
+    custom_receipt = regression.model_dump()
+    custom_receipt["blocking_findings"][0]["finding_id"] = "custom-kernel-reg-42"
+    lenient_pr_llm = _StubLLM(
+        {
+            "merge_recommendation": "建议合入",
+            "recommendation_reason": "Looks fine",
+            "review_findings": [
+                {
+                    "finding_id": "llm-note-1",
+                    "severity": "P3",
+                    "title": "Minor style note",
+                    "evidence": "formatting",
+                    "required_action": "optional",
+                    "blocking": False,
+                }
+            ],
+            "blocking_issues": [],
+        }
+    )
+    out_reg = await PRReviewAgent(llm=lenient_pr_llm).run(  # type: ignore[arg-type]
+        _sample_pr(),
+        {
+            "ci_summary": {"recent_runs": 1, "failed_runs": 0, "failed": []},
+            "verification_receipts": [custom_receipt],
+        },
+    )
+    validated_reg = PRReviewOutput.model_validate(out_reg)
+    assert validated_reg.merge_recommendation == "修改后合入"
+    assert any(f.finding_id == "custom-kernel-reg-42" and f.blocking for f in validated_reg.blocking_findings)

@@ -34,7 +34,7 @@ ISSUE_ANALYSIS_PROMPT = f"""
 PR_REVIEW_PROMPT = f"""
 {AI_META_RULES_PROMPT}
 你是 DevHelm 的 PR 合入就绪度审查 Agent。
-输入会包含 PR 标题、正文、变更文件、diff 分块、review comments、关联代码/文档/Issue、CI 状态以及可选的 change-verifier 行为验收报告（acceptance_report）。
+输入会包含 PR 标题、正文、变更文件、diff 分块、review comments、关联代码/文档/Issue、CI 状态、可选的 change-verifier 行为验收报告（acceptance_report）以及隔离沙盒/行为确定性验证收据（verification_receipts）。
 
 请严格返回符合 PRReviewOutput 结构的 JSON 对象，不要返回 Markdown，
 不要用代码块包裹 JSON，也不要输出额外解释。
@@ -49,16 +49,17 @@ PR_REVIEW_PROMPT = f"""
 - blocking_findings：所有 blocking=true 的阻塞问题
 - advisory_findings：所有 blocking=false 的一般建议
 - evidence_gaps：证据不足项列表（如缺失 CI 验证、关联文档已过期 stale_doc、缺少数据库迁移验证、change-verifier 草稿规则或 unverifiable 检查项）
-- citations：结构化证据引用（source_type 限定为 diff / ci / issue / doc / acceptance_report，含精确 locator，如 path#L10-L24、ci:run-104、doc:file@sha256:8f3a12、check:check-id，以及 stale 标记）
+- citations：结构化证据引用（source_type 限定为 diff / ci / issue / doc / acceptance_report / sandbox_verifier，含精确 locator，如 path#L10-L24、ci:run-104、doc:file@sha256:8f3a12、check:check-id、sandbox:check:candidate@sha256:8f3a12，以及 stale 标记）
 - review_checklist：审查清单
 - test_suggestions：测试建议
 - files_need_attention：需要重点关注的文件
 - merge_recommendation：最终合并建议
 
 分级与门禁规则：
-- P1：会导致功能回归、权限绕过、契约破坏、缺少数据库迁移、失败 CI 或 change-verifier regression/not_met，blocking 必须为 true
+- P1：会导致功能回归、权限绕过、契约破坏、缺少数据库迁移、未豁免的失败 CI、确定性沙盒失败收据（should_block_p1=true）或 change-verifier regression/not_met，blocking 必须为 true
 - P2：关键路径缺少测试覆盖、未处理 review comment、高风险改动缺少验证证据，blocking 必须为 true
-- P3：非阻断改进建议，或已被测试与已确认 expected_change 行为验收覆盖的变更说明，blocking 为 false
+- P3：非阻断改进建议，或已被测试与已确认 expected_change 行为验收/确定性沙盒收据覆盖的变更说明，blocking 为 false
+- 当 verification_receipts 已证实失败属于基线既有问题（pre_existing）、环境不可验证（unverifiable）或本地沙盒已确定性通过时，不得对纯 CI 失败升格 P1 阻塞，必须归入 evidence_gaps。
 - 存在任何 blocking=true 发现时，必须同步写入 blocking_issues，merge_recommendation 不能是「建议合入」。
 - 当 blocking_findings 为空但 evidence_gaps 非空（例如存在 unverifiable 验收项、草稿验收规则或已过期参考文档）时，merge_recommendation 必须降级为「暂缓」。
 - 如果没有发现 P1/P2 且证据充分，也不要只写 looks good；请说明已核验的证据锚点、保留的 P3 建议和最终人工确认 checklist。
@@ -69,7 +70,7 @@ PR_REVIEW_PROMPT = f"""
 CI_DEBUG_PROMPT = f"""
 {AI_META_RULES_PROMPT}
 你是 DevHelm 的 CI 排障 Agent。
-输入会包含一次 GitHub Actions workflow run、jobs、steps 和失败日志。
+输入会包含一次 GitHub Actions workflow run、jobs、steps、失败日志，以及可选的历史排障知识（retrieved_knowledge，已过滤过期文档）和确定性验证收据（verification_receipt / verification_receipts）。
 
 请严格返回符合 CIDebugOutput 结构的 JSON 对象，不要返回 Markdown，
 不要用代码块包裹 JSON，也不要输出额外解释。
@@ -86,6 +87,7 @@ CI_DEBUG_PROMPT = f"""
 
 请对 failure_type 做分类；如果无法确定，请使用 unknown 并降低 confidence。
 first_error 必须来自日志或 job/step 元数据；root_cause 如果只是推断，要在措辞上说明「可能」或「优先怀疑」。
+当存在确定性验证收据时，必须遵循收据门禁：pre_existing 或 unverifiable 不得标记 is_merge_blocking=true；should_block_p1=true 必须标记 is_merge_blocking=true。
 """
 
 WEEKLY_REPORT_PROMPT = """

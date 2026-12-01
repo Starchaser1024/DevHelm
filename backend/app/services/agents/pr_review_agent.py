@@ -11,6 +11,7 @@ from app.services.agents.pr_review_heuristics import (
     estimate_review_confidence,
     evaluate_context_acceptance,
     evaluate_diff_and_context_risks,
+    evaluate_verification_receipts,
     find_migration_files,
     find_risky_files,
     is_doc_file,
@@ -50,7 +51,9 @@ class PRReviewAgent(BaseAgent):
         )
         if llm_output:
             try:
-                return PRReviewOutput.model_validate(self._merge_with_fallback(llm_output, fallback)).model_dump()
+                return PRReviewOutput.model_validate(
+                    self._merge_with_fallback(llm_output, fallback, context=context)
+                ).model_dump()
             except Exception:
                 pass
         return fallback
@@ -148,7 +151,27 @@ class PRReviewAgent(BaseAgent):
             confidence=estimate_review_confidence(files, context, failed_ci, blocking_issues, evidence_gaps, acceptance_summary),
         ).model_dump()
 
-    def _merge_with_fallback(self, output: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    def _is_pure_ci_finding(self, finding: dict[str, Any]) -> bool:
+        citations = finding.get("citations") or []
+        citation_types = {
+            str(item.get("source_type") or "")
+            for item in citations
+            if isinstance(item, dict) and item.get("source_type")
+        }
+        if citation_types == {"ci"}:
+            return True
+        text = f"{finding.get('title', '')} {finding.get('evidence', '')}".lower()
+        ci_only_markers = ("失败 ci", "ci 失败", "ci failure", "failed ci", "workflow run", "github actions")
+        non_ci_markers = ("权限", "认证", "auth", "契约", "contract", "alembic", "migration", "沙盒", "sandbox", "regression")
+        return not citation_types and any(m in text for m in ci_only_markers) and not any(m in text for m in non_ci_markers)
+
+    def _merge_with_fallback(
+        self,
+        output: dict[str, Any],
+        fallback: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         merged = {**fallback, **output}
         for key in (
             "plan", "executed_steps", "review_findings", "key_changes", "risk_points",
@@ -163,24 +186,57 @@ class PRReviewAgent(BaseAgent):
         merged["acceptance_summary"] = fallback.get("acceptance_summary") or merged.get("acceptance_summary")
         normalized_findings = self._normalize_review_findings(merged.get("review_findings"), fallback)
 
+        verifier_eval = evaluate_verification_receipts(context or {})
+        ci_exonerated = bool(
+            verifier_eval["receipts"]
+            and not verifier_eval["has_deterministic_block"]
+            and (
+                verifier_eval["has_pre_existing_failure"]
+                or verifier_eval["has_unverifiable_receipt"]
+                or verifier_eval["has_deterministic_pass"]
+            )
+        )
+        # Preserve every deterministic blocking finding by exact receipt finding_id (not prefix).
+        required_blocking_ids = {
+            str(item.get("finding_id") or "")
+            for item in verifier_eval["blocking_findings"]
+            if item.get("finding_id")
+        }
+        for fb_item in fallback.get("review_findings") or []:
+            fid = str(fb_item.get("finding_id") or "")
+            if fb_item.get("blocking") and (fid.startswith("acceptance-") or fid in required_blocking_ids):
+                required_blocking_ids.add(fid)
+
+        if ci_exonerated:
+            for item in normalized_findings:
+                fid = str(item.get("finding_id") or "")
+                if item.get("blocking") and fid not in required_blocking_ids and self._is_pure_ci_finding(item):
+                    item["blocking"] = False
+                    item["severity"] = "P3"
+
         existing_ids = {item.get("finding_id") for item in normalized_findings if item.get("finding_id")}
         for fb_item in fallback.get("review_findings") or []:
             fid = str(fb_item.get("finding_id") or "")
-            if fid.startswith(("acceptance-", "sandbox-", "verifier-")) and fid not in existing_ids:
+            if fid in required_blocking_ids and fid not in existing_ids:
                 normalized_findings.insert(0, fb_item)
+                existing_ids.add(fid)
 
         merged["review_findings"] = normalized_findings
         merged["evidence_gaps"] = self._merge_evidence_gaps(merged.get("evidence_gaps"), fallback.get("evidence_gaps"))
         merged["citations"] = [*fallback.get("citations", []), *(merged.get("citations") or [])]
-        merged["blocking_issues"] = self._blocking_issues_from_findings(merged.get("blocking_issues"), merged["review_findings"])
+        raw_blocking_seed = [] if ci_exonerated else merged.get("blocking_issues")
+        merged["blocking_issues"] = self._blocking_issues_from_findings(raw_blocking_seed, merged["review_findings"])
 
         if merged["blocking_issues"] and merged.get("merge_recommendation") == "建议合入":
             merged["merge_recommendation"] = "修改后合入"
             merged["recommendation_reason"] = "存在 P1/P2 审查发现，完成修复或确认后才能放行。"
-        elif not merged["blocking_issues"] and merged["evidence_gaps"] and merged.get("merge_recommendation") == "建议合入":
-            merged["merge_recommendation"] = "暂缓"
-            gap_titles = "、".join(str(item.get("title") or "") for item in merged["evidence_gaps"][:2] if item.get("title"))
-            merged["recommendation_reason"] = f"存在待补齐的验证证据缺口（{gap_titles}），补齐前暂缓合入。"
+        elif not merged["blocking_issues"] and merged["evidence_gaps"]:
+            if merged.get("merge_recommendation") == "建议合入" or (
+                ci_exonerated and merged.get("merge_recommendation") == "修改后合入"
+            ):
+                merged["merge_recommendation"] = "暂缓"
+                gap_titles = "、".join(str(item.get("title") or "") for item in merged["evidence_gaps"][:2] if item.get("title"))
+                merged["recommendation_reason"] = f"存在待补齐的验证证据缺口（{gap_titles}），补齐前暂缓合入。"
         return merged
 
     def _normalize_review_findings(self, items: Any, fallback: dict[str, Any]) -> list[dict[str, Any]]:
