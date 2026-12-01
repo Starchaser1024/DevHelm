@@ -44,6 +44,7 @@ from app.services.chat_runtime import (
 )
 from app.services.conversations import ensure_conversation, touch_conversation
 from app.services.memory_hub import record_recall_event as record_recall_event
+from app.services.rsi.policy_store import resolve_runtime_policy
 
 router = APIRouter()
 
@@ -334,6 +335,11 @@ async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str,
     EvidenceStore(db).rebuild_repo(repo, conversation)
     db.commit()
     assembled = ContextAssembler(db).assemble(repo, conversation, payload.message)
+    _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+        db,
+        repo_id=repo.id,
+        routing_key=f"conv:{conversation.id}",
+    )
     context = {
         **_client_context(payload.context),
         **_skill_runtime_context(),
@@ -344,6 +350,8 @@ async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str,
         "evidence": assembled.evidence,
         "compression_stats": assembled.compression_stats,
         "progressive_compaction": compaction_stats,
+        "tool_budget": runtime_policy.tool_budget.model_dump(mode="json"),
+        "review_policy": runtime_policy.review_gate.model_dump(mode="json"),
     }
     context["tools"] = _build_conversation_tools(repo, conversation, db)
     result = await ChatAgent().run({"message": payload.message}, context)
@@ -398,6 +406,11 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
     EvidenceStore(db).rebuild_repo(repo, conversation)
     db.commit()
     assembled = ContextAssembler(db).assemble(repo, conversation, payload.message)
+    _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+        db,
+        repo_id=repo.id,
+        routing_key=f"conv:{conversation.id}",
+    )
     context = {
         **_client_context(payload.context),
         **_skill_runtime_context(),
@@ -408,6 +421,8 @@ async def _conversation_sse(payload: ChatRequest, db: Session):
         "evidence": assembled.evidence,
         "compression_stats": assembled.compression_stats,
         "progressive_compaction": compaction_stats,
+        "tool_budget": runtime_policy.tool_budget.model_dump(mode="json"),
+        "review_policy": runtime_policy.review_gate.model_dump(mode="json"),
     }
     context["tools"] = _build_conversation_tools(repo, conversation, db)
     try:

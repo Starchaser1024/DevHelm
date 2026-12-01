@@ -11,7 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.db.models import ActionDraft, AgentRun, AgentTaskRun, AgentWorkflowRun, AnalysisResult, AuditLog, BackgroundJob, ChatFeedback, ChatMessage, ChatSession, CodeRelation, CodeSymbol, Conversation, ConversationMemory, Document, EvidenceItem, Issue, KnowledgeBaseConfig, KnowledgeGraphEdge, KnowledgeSourceDocument, MemoryCandidate, PRFile, PRHeadState, PRReviewComment, ProjectIndexState, PullRequest, RecallEvent, Repository, RetrievalTestRun, StreamEvent, ThreadMemory, User, WebhookDelivery, WorkflowRun, Workspace
+from app.db.models import ActionDraft, AgentRun, AgentTaskRun, AgentWorkflowRun, AnalysisResult, AuditLog, BackgroundJob, ChatFeedback, ChatMessage, ChatSession, CodeRelation, CodeSymbol, Conversation, ConversationMemory, Document, EvidenceItem, EvolutionRun, Issue, KnowledgeBaseConfig, KnowledgeGraphEdge, KnowledgeSourceDocument, MemoryCandidate, PRFile, PRHeadState, PRReviewComment, PolicyVersion, ProjectIndexState, PullRequest, RecallEvent, Repository, RetrievalTestRun, StreamEvent, ThreadMemory, User, WebhookDelivery, WorkflowRun, Workspace
 from app.db.session import get_db
 from app.schemas.repos import RepoConnectRequest, RepoConnectResponse, RepoResponse, RepoSyncRequest, RepoSyncResponse
 from app.core.config import settings
@@ -448,6 +448,20 @@ async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
             AgentRun.conversation_id.in_(conversation_ids) if conversation_ids else False,
         )
     ).delete(synchronize_session=False)
+    repo_policy_ids = [row.id for row in db.query(PolicyVersion.id).filter(PolicyVersion.repo_id == repo.id).all()]
+    db.query(EvolutionRun).filter(
+        or_(
+            EvolutionRun.repo_id == repo.id,
+            EvolutionRun.baseline_policy_id.in_(repo_policy_ids) if repo_policy_ids else False,
+            EvolutionRun.candidate_policy_id.in_(repo_policy_ids) if repo_policy_ids else False,
+        )
+    ).delete(synchronize_session=False)
+    if repo_policy_ids:
+        db.query(PolicyVersion).filter(PolicyVersion.repo_id == repo.id).update(
+            {PolicyVersion.parent_version_id: None},
+            synchronize_session=False,
+        )
+        db.query(PolicyVersion).filter(PolicyVersion.repo_id == repo.id).delete(synchronize_session=False)
     db.query(BackgroundJob).filter(BackgroundJob.repo_id == repo.id).delete(synchronize_session=False)
     db.query(PRHeadState).filter(PRHeadState.repo_id == repo.id).delete(synchronize_session=False)
     db.query(WebhookDelivery).filter(WebhookDelivery.repo_id == repo.id).delete(synchronize_session=False)

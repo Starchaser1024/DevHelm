@@ -23,6 +23,7 @@ from app.services.chat_runtime.workspace_tools import (
     _semantic_search,
 )
 from app.services.memory_hub import record_recall_event
+from app.services.rsi.policy_store import resolve_runtime_policy
 from app.services.skills import SkillRegistry
 
 
@@ -193,6 +194,11 @@ def _build_engineering_workflow_runtime(
         runtime = agent_skill_context(entrypoint).get("skill_runtime")
         return {**result, "_skill_runtime": {**runtime, "validation": "entrypoint_completed"}} if runtime else result
 
+    _wf_policy_row, _wf_policy_source, wf_runtime_policy = resolve_runtime_policy(
+        db,
+        repo_id=repo.id,
+        routing_key=f"workflow:{repo.id}:{selected_pr.id if selected_pr else 'repo'}",
+    )
     workflow_context = {
         **safe_context,
         "repo_id": str(repo.id),
@@ -213,6 +219,7 @@ def _build_engineering_workflow_runtime(
         "workflow_run_explicit": requested_run_number is not None,
         "requires_safety": bool(_risky_action(message)),
         "team_members": safe_context.get("team_members") or [],
+        "tool_budget": wf_runtime_policy.tool_budget.model_dump(mode="json"),
     }
 
     async def run_repo_health(task: WorkflowTask, spec: WorkflowSpec, workflow_context: dict[str, Any]) -> WorkflowTaskResult:
@@ -280,7 +287,12 @@ def _build_engineering_workflow_runtime(
                 "latest_failed_run": claimed_ci_run.name if claimed_ci_run and claimed_ci_run.conclusion == "failure" else None,
             },
         }
-        result = await PRReviewAgent().run(
+        _pr_policy_row, _pr_policy_source, pr_runtime_policy = resolve_runtime_policy(
+            db,
+            repo_id=repo.id,
+            routing_key=f"pr:{pull_request.id}",
+        )
+        result = await PRReviewAgent(review_policy=pr_runtime_policy.review_gate).run(
             {
                 "number": pull_request.number,
                 "title": pull_request.title,

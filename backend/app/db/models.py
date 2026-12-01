@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     BigInteger,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -41,6 +42,22 @@ class SingleflightRole(StrEnum):
     LEADER = "leader"
     FOLLOWER = "follower"
     STANDALONE = "standalone"
+
+
+class PolicyVersionStatus(StrEnum):
+    CANDIDATE = "candidate"
+    CANARY = "canary"
+    ACTIVE = "active"
+    ROLLED_BACK = "rolled_back"
+    REJECTED = "rejected"
+    ARCHIVED = "archived"
+
+
+class EvolutionRunStatus(StrEnum):
+    COMPLETED = "completed"
+    PROMOTED = "promoted"
+    REJECTED = "rejected"
+    FAILED = "failed"
 
 
 class User(Base):
@@ -681,3 +698,59 @@ class StreamEvent(Base):
     event_type: Mapped[str] = mapped_column(String(80), index=True)
     payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class PolicyVersion(Base):
+    __tablename__ = "policy_versions"
+    __table_args__ = (
+        UniqueConstraint("scope_key", "version_number", name="uq_policy_versions_scope_ver"),
+        CheckConstraint(
+            "traffic_percentage >= 0 AND traffic_percentage <= 100",
+            name="ck_policy_versions_traffic_pct",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("repositories.id"), nullable=True, index=True)
+    scope_key: Mapped[str] = mapped_column(String(64), default="global", index=True)
+    version_number: Mapped[int] = mapped_column(Integer, default=1)
+    parent_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("policy_versions.id"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(40), default=PolicyVersionStatus.CANDIDATE, index=True)
+    traffic_percentage: Mapped[int] = mapped_column(Integer, default=0)
+    policy_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    policy_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    diff_from_parent_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    source: Mapped[str] = mapped_column(String(60), default="manual", index=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class EvolutionRun(Base):
+    __tablename__ = "evolution_runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("repositories.id"), nullable=True, index=True)
+    dataset_name: Mapped[str] = mapped_column(String(200), index=True)
+    dataset_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    split_strategy: Mapped[str] = mapped_column(String(80), default="stratified_hash_v1")
+    baseline_policy_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("policy_versions.id"), nullable=True, index=True
+    )
+    candidate_policy_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("policy_versions.id"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(40), default=EvolutionRunStatus.COMPLETED, index=True)
+    decision_reason: Mapped[str] = mapped_column(Text, default="")
+    dev_case_count: Mapped[int] = mapped_column(Integer, default=0)
+    held_out_case_count: Mapped[int] = mapped_column(Integer, default=0)
+    attribution_report_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    baseline_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    candidate_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    pareto_report_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

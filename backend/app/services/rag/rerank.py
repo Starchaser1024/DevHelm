@@ -73,6 +73,8 @@ def _heuristic_score(
     candidate: dict[str, Any],
     *,
     stale_policy: StalePolicy = "downweight",
+    stale_score_multiplier: float = STALE_SCORE_MULTIPLIER,
+    fingerprint_match_bonus: float = FINGERPRINT_MATCH_BONUS,
 ) -> tuple[float, str, bool]:
     terms = _tokens(query)
     metadata = candidate.get("metadata") or {}
@@ -80,7 +82,7 @@ def _heuristic_score(
     if not terms:
         base_only = _normalise(float(candidate.get("score") or 0.0))
         if stale and stale_policy == "downweight":
-            return _normalise(base_only * STALE_SCORE_MULTIPLIER), "base score only, stale doc downweighted", True
+            return _normalise(base_only * stale_score_multiplier), "base score only, stale doc downweighted", True
         return base_only, "base score only", False
     text = _candidate_text(candidate)
     title = str(candidate.get("title") or "").lower()
@@ -97,7 +99,7 @@ def _heuristic_score(
     sources = set((candidate.get("retrieval") or {}).get("sources") or [])
     dual_recall_bonus = 0.05 if {"vector", "keyword"}.issubset(sources) else 0.0
     fingerprint_match = bool(candidate.get("fingerprint_match") or "fingerprint" in sources)
-    fingerprint_bonus = FINGERPRINT_MATCH_BONUS if fingerprint_match else 0.0
+    fingerprint_bonus = fingerprint_match_bonus if fingerprint_match else 0.0
     freshness_bonus = 0.0 if stale else _freshness_bonus(metadata)
     source_type = str(candidate.get("source_type") or "").lower()
     source_type_bonus = 0.03 if source_type and any(term in source_type for term in terms) else 0.0
@@ -117,7 +119,7 @@ def _heuristic_score(
     )
     stale_penalized = False
     if stale and stale_policy == "downweight":
-        score *= STALE_SCORE_MULTIPLIER
+        score *= stale_score_multiplier
         stale_penalized = True
     reasons = []
     if fingerprint_match:
@@ -149,6 +151,8 @@ def rerank_documents(
     limit: int,
     *,
     stale_policy: StalePolicy = "downweight",
+    stale_score_multiplier: float = STALE_SCORE_MULTIPLIER,
+    fingerprint_match_bonus: float = FINGERPRINT_MATCH_BONUS,
 ) -> list[dict[str, Any]]:
     if not candidates:
         return []
@@ -166,6 +170,8 @@ def rerank_documents(
             query,
             candidate,
             stale_policy=stale_policy,
+            stale_score_multiplier=stale_score_multiplier,
+            fingerprint_match_bonus=fingerprint_match_bonus,
         )
         ranked.append(
             {

@@ -19,6 +19,7 @@ from app.services.pr_acceptance import get_latest_pr_acceptance_report
 from app.services.rag.indexing import sanitize_ci_log
 from app.services.rag.retrieval import search_similar_documents
 from app.services.rag.troubleshooting_retrieval import search_troubleshooting_db
+from app.services.rsi.policy_store import resolve_runtime_policy
 from app.services.sse_stream import append_stream_event, format_sse_event, iter_resumable_sse, parse_last_event_id
 from app.services.verifiers import HTTPBehavioralVerifier
 from app.services.worktree_manager import prepare_pr_worktree
@@ -383,15 +384,27 @@ def _build_ci_analysis_context(db: Session, run: WorkflowRun, conversation_id: U
         )
     ]
     chat_evidence = _conversation_evidence(db, run, conversation_id, semantic_query)
+    _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+        db,
+        repo_id=run.repo_id,
+        routing_key=f"ci:{run.id}",
+    )
+    ret_cfg = runtime_policy.retrieval
     troubleshooting = search_troubleshooting_db(
         db,
         run.repo_id,
         run.logs_text or "",
         title=run.name,
         changed_files=related_files,
-        mode="hybrid_rerank",
-        top_k=5,
-        stale_policy="filter",
+        mode=ret_cfg.mode,
+        top_k=ret_cfg.top_k,
+        stale_policy=ret_cfg.stale_policy,
+        rrf_k=ret_cfg.rrf_k,
+        rrf_weight_fingerprint=ret_cfg.rrf_weight_fingerprint,
+        rrf_weight_bm25=ret_cfg.rrf_weight_bm25,
+        rrf_weight_vector=ret_cfg.rrf_weight_vector,
+        stale_score_multiplier=ret_cfg.stale_score_multiplier,
+        fingerprint_match_bonus=ret_cfg.fingerprint_match_bonus,
         exclude_source_id=run.id,
     )
     retrieved_knowledge = [hit.model_dump(mode="json") for hit in troubleshooting.hits]

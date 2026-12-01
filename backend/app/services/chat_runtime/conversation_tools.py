@@ -9,6 +9,7 @@ from app.db.models import ActionDraft, Conversation, Issue, PullRequest, Reposit
 from app.services.agents.ci_debug_agent import CIDebugAgent
 from app.services.agents.issue_agent import IssueAgent
 from app.services.agents.pr_review_agent import PRReviewAgent
+from app.services.rsi.policy_store import resolve_runtime_policy
 from app.services.agents.report_agent import ReportAgent
 from app.services.agents.safety_agent import SafetyAgent
 from app.services.agents.workflow_orchestrator import WorkflowOrchestrator
@@ -253,7 +254,12 @@ def _build_conversation_tools(repo: Repository | None, conversation: Conversatio
         )
         if not pr:
             return {"route": "pr_review", "tool_calls": [], "answer": f"仓库 {repo.full_name} 还没有同步到 PR。", "citations": []}
-        result = await PRReviewAgent().run(
+        _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+            db,
+            repo_id=repo.id,
+            routing_key=f"pr:{pr.id}",
+        )
+        result = await PRReviewAgent(review_policy=runtime_policy.review_gate).run(
             {
                 "number": pr.number,
                 "title": pr.title,

@@ -15,7 +15,13 @@ from app.db.models import Document
 from app.services.context_compression import estimate_tokens
 from app.services.log_fingerprint import ScrubbedLogResult, scrub_log_text
 from app.services.rag.embeddings import deterministic_embedding
-from app.services.rag.rerank import StalePolicy, is_stale_document, rerank_documents
+from app.services.rag.rerank import (
+    FINGERPRINT_MATCH_BONUS,
+    STALE_SCORE_MULTIPLIER,
+    StalePolicy,
+    is_stale_document,
+    rerank_documents,
+)
 from app.services.rag.source_policy import RAG_SOURCE_TYPES, is_searchable_source
 
 TroubleshootingRetrievalMode = Literal[
@@ -322,6 +328,12 @@ class TroubleshootingRetriever:
         *,
         mode: TroubleshootingRetrievalMode = "hybrid_rerank",
         stale_policy: StalePolicy = "filter",
+        rrf_k: float = RRF_K,
+        rrf_weight_fingerprint: float = RRF_WEIGHT_FINGERPRINT,
+        rrf_weight_bm25: float = RRF_WEIGHT_BM25,
+        rrf_weight_vector: float = RRF_WEIGHT_VECTOR,
+        stale_score_multiplier: float = STALE_SCORE_MULTIPLIER,
+        fingerprint_match_bonus: float = FINGERPRINT_MATCH_BONUS,
     ) -> TroubleshootingSearchResult:
         query_text, scrubbed, raw_tokens, effective_tokens = self._build_query_text(query, mode=mode)
         compression_ratio = round(effective_tokens / raw_tokens, 4) if raw_tokens > 0 else 1.0
@@ -383,19 +395,19 @@ class TroubleshootingRetriever:
 
         for rank, row in enumerate(fp_matches, start=1):
             entry = _ensure_entry(row)
-            entry["rrf_score"] += RRF_WEIGHT_FINGERPRINT / (RRF_K + rank)
+            entry["rrf_score"] += rrf_weight_fingerprint / (rrf_k + rank)
             entry["fingerprint_match"] = True
             entry["sources"].append("fingerprint")
 
         for rank, (row, score) in enumerate(bm25_ranked[: max(query.top_k * 8, 40)], start=1):
             entry = _ensure_entry(row)
-            entry["rrf_score"] += RRF_WEIGHT_BM25 / (RRF_K + rank)
+            entry["rrf_score"] += rrf_weight_bm25 / (rrf_k + rank)
             entry["keyword_score"] = round(score / max_bm25, 4)
             entry["sources"].append("keyword")
 
         for rank, (row, score) in enumerate(vector_ranked[: max(query.top_k * 8, 40)], start=1):
             entry = _ensure_entry(row)
-            entry["rrf_score"] += RRF_WEIGHT_VECTOR / (RRF_K + rank)
+            entry["rrf_score"] += rrf_weight_vector / (rrf_k + rank)
             entry["vector_score"] = round(score / max_vec, 4)
             entry["sources"].append("vector")
 
@@ -440,6 +452,8 @@ class TroubleshootingRetriever:
                 candidates,
                 limit=query.top_k,
                 stale_policy=stale_policy,
+                stale_score_multiplier=stale_score_multiplier,
+                fingerprint_match_bonus=fingerprint_match_bonus,
             )
             stale_filtered = max(
                 0,
@@ -497,6 +511,12 @@ def search_troubleshooting_db(
     mode: TroubleshootingRetrievalMode = "hybrid_rerank",
     top_k: int = 5,
     stale_policy: StalePolicy = "filter",
+    rrf_k: float = RRF_K,
+    rrf_weight_fingerprint: float = RRF_WEIGHT_FINGERPRINT,
+    rrf_weight_bm25: float = RRF_WEIGHT_BM25,
+    rrf_weight_vector: float = RRF_WEIGHT_VECTOR,
+    stale_score_multiplier: float = STALE_SCORE_MULTIPLIER,
+    fingerprint_match_bonus: float = FINGERPRINT_MATCH_BONUS,
     exclude_source_id: str | uuid.UUID | None = None,
     max_chunks_per_source: int = 1,
     embed_fn: Callable[[str], list[float]] | None = None,
@@ -551,7 +571,17 @@ def search_troubleshooting_db(
         changed_files=list(changed_files or []),
         top_k=fetch_k,
     )
-    result = retriever.search(query, mode=mode, stale_policy=stale_policy)
+    result = retriever.search(
+        query,
+        mode=mode,
+        stale_policy=stale_policy,
+        rrf_k=rrf_k,
+        rrf_weight_fingerprint=rrf_weight_fingerprint,
+        rrf_weight_bm25=rrf_weight_bm25,
+        rrf_weight_vector=rrf_weight_vector,
+        stale_score_multiplier=stale_score_multiplier,
+        fingerprint_match_bonus=fingerprint_match_bonus,
+    )
     if max_chunks_per_source > 0 and result.hits:
         source_counts: Counter[tuple[str, str]] = Counter()
         deduped_hits: list[TroubleshootingHit] = []

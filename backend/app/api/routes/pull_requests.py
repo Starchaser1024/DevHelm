@@ -22,6 +22,7 @@ from app.schemas.pull_requests import (
     PullRequestResponse,
 )
 from app.services.agents.pr_review_agent import PRReviewAgent
+from app.services.rsi.policy_store import resolve_runtime_policy
 from app.services.chat_memory import ContextAssembler
 from app.services.code_search import search_repository_code
 from app.services.permissions import require_permission
@@ -468,7 +469,12 @@ async def _pr_analysis_sse(pr_id: UUID, conversation_id: UUID | None, db: Sessio
     if pr is None:
         yield _encode_sse("error", {"message": "未找到 PR"})
         return
-    agent = PRReviewAgent()
+    _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+        db,
+        repo_id=pr.repo_id,
+        routing_key=f"pr:{pr.id}",
+    )
+    agent = PRReviewAgent(review_policy=runtime_policy.review_gate)
     payload = _pr_payload(pr)
     plan = _pr_review_plan()
     try:
@@ -545,7 +551,12 @@ async def analyze_pull_request(
     pr = db.query(PullRequest).options(selectinload(PullRequest.files), selectinload(PullRequest.review_comments)).filter(PullRequest.id == pr_id).one_or_none()
     if pr is None:
         raise HTTPException(status_code=404, detail="未找到 PR")
-    agent = PRReviewAgent()
+    _policy_row, _policy_source, runtime_policy = resolve_runtime_policy(
+        db,
+        repo_id=pr.repo_id,
+        routing_key=f"pr:{pr.id}",
+    )
+    agent = PRReviewAgent(review_policy=runtime_policy.review_gate)
     snapshot_enabled = use_pr_snapshot if use_worktree is None else use_worktree
     snapshot = _prepare_pr_snapshot_context(db, pr, snapshot_enabled)
     _query, context, counts = _build_pr_analysis_context(db, pr, conversation_id)

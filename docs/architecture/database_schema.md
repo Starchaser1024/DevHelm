@@ -1,32 +1,37 @@
 # 数据库模型设计（Database Schema）
 
-ORM 模型统一定义于 `backend/app/db/models.py`，结构演进通过 `backend/migrations/`（Alembic）管理，共包含 32 张核心业务与运行态追踪表，按领域划分为六组：
+ORM 模型统一定义于 `backend/app/db/models.py`，共 **39 张表**；生产结构演进通过 `backend/migrations/`（Alembic 单头迁移链：`fc8204da5558` -> `a91d3e7c4b21` -> `c4e9b2f10a73`）管理，按领域划分为七组：
 
-## 1. 仓库与 GitHub 同步域
-- `users`：本地操作者与权限角色。
-- `repositories`：已连接仓库元数据、托管平台类型、本地 Checkout 路径与 Fernet 加密存储的访问凭据。
-- `issues` / `pull_requests` / `pr_files` / `pr_review_comments` / `workflow_runs`：同步自 GitHub 的协作实体、Diff 补丁、行级评审评论及脱敏后的失败 CI 日志与步骤树（`workflow_runs.jobs`）。
+## 1. 仓库与 GitHub 同步域（8 张）
+- `users`：本地操作者与 RBAC 角色（`owner` / `maintainer` / `developer` / `viewer`）。
+- `repositories`：已连接仓库元数据、托管类型、本地 Checkout 路径与 Fernet 加密凭据。
+- `workspaces`：多仓库工作区分组。
+- `issues` / `pull_requests` / `pr_files` / `pr_review_comments` / `workflow_runs`：同步自 GitHub 的协作实体、Diff 补丁、行级评论、失败步骤树与冷存储对象键（`log_object_key`、`error_fingerprint`）。
 
-## 2. 对话、双轨记忆与上下文压缩域
-- `conversations`：仓库级多会话隔离容器。
-- `chat_messages`：持久化完整对话转录；其中 `role='system'` 且 `meta.subtype='compact_boundary'` 的记录作为渐进式上下文压缩边界，保存被摘要区间引用与保留消息 ID 列表。
-- `chat_sessions`：每轮对话封存快照（包含原始消息、工具调用事件、Token 计量诊断与记忆提取结果）。
-- `conversation_memories` / `thread_memories`：结构化增量会话记忆（`summary`、`facts`、`decisions`、`open_questions`、`tasks`、`user_preferences`、`repo_context`、`citations`）。
-- `memory_candidates` / `recall_events`：待人工确认入库的长期知识候选及每次 MCP / RAG 召回的可观测记录。
+## 2. 异步摄入、状态围栏与任务调度域（5 张）
+- `webhook_deliveries`：`delivery_id` 唯一键幂等记录、Payload SHA-256、冷存储日志键与关联作业 ID。
+- `pr_head_states`：按 `(repo_id, pr_number)` 唯一约束记录 `latest_head_sha`、单调 `fencing_token` 与历史 `seen_shas`。
+- `singleflight_groups`：按 `(error_fingerprint, window_bucket)` 唯一约束协调跨 Worker Leader 选举与同源根因共享。
+- `background_jobs`：持久化异步任务队列表，保存优先级、租约到期时间（`lease_expires_at`）、心跳、重试计数、DLQ 原因、围栏令牌与 Singleflight 角色。
+- `stream_events`：带自增整型主键的 SSE 事件日志表，支撑 `Last-Event-ID` 断点续传。
 
-## 3. 混合 RAG 与知识库域
-- `knowledge_bases` / `rag_configs`：仓库知识库切片参数、Embedding 模型、混合检索权重、Rerank 开关与分数阈值配置。
-- `documents` / `evidence_items`：结构化切片后的非结构化知识片段与面向关键词/混合检索的去范式化证据索引。
-- `project_index_states`：本地仓库文档（README / ADR / `docs/` / manifest）指纹、索引策略（`.devhelm/index.yml`）与扫描状态。
+## 3. 对话、双轨记忆与上下文压缩域（8 张）
+- `conversations` / `chat_messages` / `chat_sessions`：多会话隔离、完整持久转录（含 `compact_boundary` 压缩边界）与回合封存快照。
+- `thread_memories` / `conversation_memories`：结构化增量会话记忆。
+- `evidence_items` / `recall_events` / `memory_candidates`：检索证据、召回轨迹与待审核长期记忆候选。
 
-## 4. 代码索引与项目知识图谱域
-- `code_symbols` / `code_relations`：本地源码符号定义与调用/引用关系。
-- `knowledge_nodes` / `knowledge_edges`：跨 Issue、PR、CI、成员、文档、记忆与代码文件的可追溯图谱节点与关系边。
+## 4. 混合 RAG 与知识库域（5 张）
+- `knowledge_base_configs` / `knowledge_source_documents` / `documents` / `retrieval_test_runs` / `project_index_states`：仓库知识库配置、上传文档状态、切片与错误指纹元数据、召回测试记录及本地文档扫描状态。
 
-## 5. Agent 运行追踪与安全治理域
-- `agent_runs` / `analysis_results`：单次对话及专项 Issue / PR / CI 分析结构化产物。
-- `agent_workflow_runs` / `agent_task_runs`：多 Agent 工作流规格、Observer 观察结论与子任务级执行轨迹。
-- `action_drafts` / `audit_logs` / `chat_feedbacks`：待人工确认的外部写操作安全草稿、权限审计日志及用户回答质量反馈。
+## 5. 代码索引与项目知识图谱域（3 张）
+- `code_symbols` / `code_relations` / `knowledge_graph_edges`：本地源码符号定义、调用关系及跨实体关联边。
 
-## 6. 评测基准域
-- `eval_runs`：离线确定性评测与异步 RAGAS 0.4 回归评测的配置快照、数据集 SHA-256、逐题工具轨迹、五维指标得分及失败诊断报告。
+## 6. Agent 运行追踪与安全治理域（7 张）
+- `agent_runs` / `analysis_results`：单次对话及专项 Issue / PR / CI 分析与人工反馈（`pr_review_feedback`）持久化产物。
+- `agent_workflow_runs` / `agent_task_runs`：多 Agent 工作流规格与子任务执行轨迹。
+- `action_drafts` / `audit_logs` / `chat_feedback`：带 Fencing Token 的待审批外部写草稿、权限与策略审计日志及对话负反馈记录。
+
+## 7. 评测与 RSI 策略演进域（3 张）
+- `eval_runs`：离线确定性评测、PR 合入就绪度回归与 RAGAS 0.4 评测快照。
+- `policy_versions`：按 `(scope_key, version_number)` 唯一约束保存不可变策略版本（`retrieval` / `review_gate` / `tool_budget`）、规范化 `policy_sha256`、`diff_from_parent_json`、状态机与灰度比例（`CHECK 0 <= traffic_percentage <= 100`）。
+- `evolution_runs`：记录每次分折离线或 DB 反馈演进的数据集哈希、归因报告、基线/候选双折指标、Pareto 裁决及拒绝原因。
