@@ -19,6 +19,7 @@ from app.services.fencing import build_ci_action_draft_fields, persist_fenced_jo
 from app.services.job_queue import FairJobQueue
 from app.services.log_fingerprint import scrub_log_text
 from app.services.object_storage import LogObjectStore, get_default_object_store
+from app.services.rag.troubleshooting_retrieval import search_troubleshooting_db
 from app.services.rate_limiter import CircuitOpenError, UpstreamRateLimitError
 from app.services.singleflight import (
     acquire_or_join_singleflight,
@@ -292,21 +293,33 @@ class StatelessWorker:
             return
 
         agent = self.ci_agent_factory()
+        workflow_name = str(payload.get("workflow_name") or "CI")
+        retrieved_knowledge = await asyncio.to_thread(
+            self._retrieve_troubleshooting_sync,
+            snapshot["repo_id"],
+            raw_log,
+            workflow_name,
+        )
         wf_input = {
             "id": str(snapshot.get("workflow_run_id") or job_id),
-            "name": str(payload.get("workflow_name") or "CI"),
+            "name": workflow_name,
             "status": "completed",
             "conclusion": str(payload.get("conclusion") or "failure"),
             "jobs": payload.get("jobs") or [],
             "logs_text": scrubbed.canonical_signature,
         }
-        context = {
+        context: dict[str, Any] = {
             "repo_id": str(snapshot["repo_id"]),
             "error_fingerprint": scrubbed.fingerprint,
             "first_error": scrubbed.first_error_excerpt,
             "pr_number": snapshot.get("pr_number"),
             "head_sha": snapshot.get("head_sha"),
+            "retrieved_knowledge": retrieved_knowledge,
         }
+        if payload.get("verification_receipt") is not None:
+            context["verification_receipt"] = payload["verification_receipt"]
+        if isinstance(payload.get("verification_receipts"), list):
+            context["verification_receipts"] = payload["verification_receipts"]
         result = await agent.run(wf_input, context, raise_on_rate_limit=True)
         result["error_fingerprint"] = scrubbed.fingerprint
 
@@ -333,6 +346,24 @@ class StatelessWorker:
                 create_draft,
                 "standalone",
             )
+
+    def _retrieve_troubleshooting_sync(
+        self,
+        repo_id: uuid.UUID,
+        raw_log: str,
+        title: str,
+    ) -> list[dict[str, Any]]:
+        with self.session_factory() as db:
+            result = search_troubleshooting_db(
+                db,
+                repo_id,
+                raw_log,
+                title=title,
+                mode="hybrid_rerank",
+                top_k=5,
+                stale_policy="filter",
+            )
+            return [hit.model_dump(mode="json") for hit in result.hits]
 
     def _release_aborted_leader_sync(self, group_id: uuid.UUID) -> None:
         with self.session_factory() as db:

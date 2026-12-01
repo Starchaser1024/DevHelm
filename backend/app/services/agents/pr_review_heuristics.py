@@ -853,11 +853,24 @@ def evaluate_diff_and_context_risks(
         )
 
     if acceptance_eval:
+        existing_finding_ids = {str(f.get("finding_id") or "") for f in review_findings if f.get("finding_id")}
+        existing_gap_ids = {str(g.get("gap_id") or "") for g in evidence_gaps if g.get("gap_id")}
         for item in acceptance_eval["blocking_findings"]:
+            fid = str(item.get("finding_id") or "")
+            if fid and fid in existing_finding_ids:
+                continue
+            if fid:
+                existing_finding_ids.add(fid)
             blocking_issues.append(f"{item['title']}：{item['required_action']}")
             risk_points.append(item["title"])
             review_findings.append(item)
-        evidence_gaps.extend(acceptance_eval["evidence_gaps"])
+        for gap in acceptance_eval["evidence_gaps"]:
+            gid = str(gap.get("gap_id") or "")
+            if gid and gid in existing_gap_ids:
+                continue
+            if gid:
+                existing_gap_ids.add(gid)
+            evidence_gaps.append(gap)
         context_citations.extend(acceptance_eval["positive_proofs"])
 
     doc_citations, stale_doc_gaps = build_doc_citations_and_gaps(
