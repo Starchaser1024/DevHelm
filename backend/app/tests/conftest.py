@@ -9,6 +9,7 @@
 import os
 
 os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+os.environ.setdefault("OBJECT_STORAGE_BACKEND", "local")
 
 import pytest
 from sqlalchemy import create_engine

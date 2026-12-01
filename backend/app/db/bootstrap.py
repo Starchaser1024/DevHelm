@@ -23,6 +23,20 @@ _LEGACY_COLUMN_PATCHES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "workflow_runs": (
         ("jobs", "JSON"),
+        ("head_sha", "VARCHAR(120)"),
+        ("pr_number", "INTEGER"),
+        ("log_object_key", "VARCHAR(256)"),
+        ("log_size_bytes", "INTEGER"),
+        ("error_fingerprint", "VARCHAR(64)"),
+    ),
+    "analysis_results": (
+        ("head_sha", "VARCHAR(120)"),
+        ("fencing_token", "BIGINT"),
+        ("error_fingerprint", "VARCHAR(64)"),
+    ),
+    "action_drafts": (
+        ("head_sha", "VARCHAR(120)"),
+        ("fencing_token", "BIGINT"),
     ),
     "code_symbols": (
         ("pr_id", "UUID"),

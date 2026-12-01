@@ -1,58 +1,91 @@
-import hashlib
-import hmac
+from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
+import asyncio
+import json
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
-from app.db.models import Repository
-from app.db.session import SessionLocal
-from app.schemas.repos import RepoSyncRequest
-from app.services.repos_sync import sync_repository_by_id
+from app.db.models import WebhookDelivery
+from app.db.session import SessionLocal, get_db
+from app.services.webhook_ingest import (
+    WebhookSignatureError,
+    ingest_webhook_delivery,
+    resolve_delivery_id,
+    verify_webhook_signature,
+)
 
 router = APIRouter()
 
 
-def verify_signature(body: bytes, signature: str | None) -> None:
-    if not settings.github_webhook_secret:
-        return
-    if not signature or not signature.startswith("sha256="):
-        raise HTTPException(status_code=401, detail="缺少 GitHub webhook 签名")
-    expected = hmac.new(settings.github_webhook_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    actual = signature.removeprefix("sha256=")
-    if not hmac.compare_digest(expected, actual):
-        raise HTTPException(status_code=401, detail="GitHub webhook 签名无效")
-
-
-def find_repo_by_full_name(full_name: str) -> Repository | None:
+def _ingest_sync(
+    *,
+    event_type: str,
+    delivery_id: str,
+    raw_body: bytes,
+    payload: dict,
+) -> dict:
     db: Session = SessionLocal()
     try:
-        return db.query(Repository).filter(Repository.full_name == full_name).one_or_none()
+        result = ingest_webhook_delivery(
+            db,
+            event_type=event_type,
+            delivery_id=delivery_id,
+            raw_body=raw_body,
+            payload=payload,
+        )
+        return result.to_response()
     finally:
         db.close()
 
 
-@router.post("/github")
+@router.post("/github", status_code=status.HTTP_202_ACCEPTED)
 async def github_webhook(
     request: Request,
-    background_tasks: BackgroundTasks,
     x_github_event: str | None = Header(default=None),
+    x_github_delivery: str | None = Header(default=None),
     x_hub_signature_256: str | None = Header(default=None),
 ) -> dict:
     body = await request.body()
-    verify_signature(body, x_hub_signature_256)
-    payload = await request.json()
-    repository = payload.get("repository") or {}
-    full_name = repository.get("full_name")
-    if not full_name:
-        return {"accepted": False, "reason": "payload.repository.full_name is missing"}
+    try:
+        verify_webhook_signature(body, x_hub_signature_256)
+    except WebhookSignatureError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
 
-    repo = find_repo_by_full_name(full_name)
-    if repo is None:
-        return {"accepted": False, "reason": f"{full_name} is not connected"}
+    try:
+        payload = json.loads(body.decode("utf-8")) if body else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON webhook payload") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Webhook payload must be a JSON object")
 
-    if x_github_event in {"issues", "pull_request", "workflow_run", "push", "check_suite", "check_run"}:
-        background_tasks.add_task(sync_repository_by_id, repo.id, RepoSyncRequest(limit=settings.auto_sync_limit))
-        return {"accepted": True, "event": x_github_event, "repo_id": str(repo.id), "action": "sync_scheduled"}
+    event_type = (x_github_event or "unknown").strip()
+    delivery_id = resolve_delivery_id(x_github_delivery, event_type, body)
+    return await asyncio.to_thread(
+        _ingest_sync,
+        event_type=event_type,
+        delivery_id=delivery_id,
+        raw_body=body,
+        payload=payload,
+    )
 
-    return {"accepted": True, "event": x_github_event, "repo_id": str(repo.id), "action": "ignored"}
+
+@router.get("/deliveries/{delivery_id}")
+async def get_webhook_delivery(delivery_id: str, db: Session = Depends(get_db)) -> dict:
+    delivery = db.query(WebhookDelivery).filter(WebhookDelivery.delivery_id == delivery_id).one_or_none()
+    if delivery is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Webhook delivery not found")
+    return {
+        "delivery_id": delivery.delivery_id,
+        "event_type": delivery.event_type,
+        "repo_id": str(delivery.repo_id) if delivery.repo_id else None,
+        "repo_full_name": delivery.repo_full_name,
+        "pr_number": delivery.pr_number,
+        "head_sha": delivery.head_sha,
+        "status": delivery.status,
+        "job_id": str(delivery.job_id) if delivery.job_id else None,
+        "log_object_key": delivery.log_object_key,
+        "log_size_bytes": delivery.log_size_bytes,
+        "log_summary": delivery.log_summary,
+        "received_at": delivery.received_at.isoformat() if delivery.received_at else None,
+    }

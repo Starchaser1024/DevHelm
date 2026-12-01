@@ -77,6 +77,33 @@ class Settings(BaseSettings):
     prompt_cache_retention: str | None = None
     repo_checkout_dir: str = ".data/repos"
     upload_dir: str = ".data/uploads"
+    object_storage_backend: str = "local"
+    object_storage_dir: str = ".data/objects"
+    minio_endpoint: str = "http://localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin"
+    minio_bucket: str = "devhelm-logs"
+    minio_region: str = "us-east-1"
+    ci_log_cold_threshold_bytes: int = 4096
+    ci_log_summary_max_chars: int = 2048
+
+    redis_url: str | None = None
+    worker_embedded_enabled: bool = False
+    worker_lease_ttl_seconds: float = 30.0
+    worker_heartbeat_interval_seconds: float = 10.0
+    worker_poll_interval_seconds: float = 0.25
+    worker_max_attempts: int = 3
+    worker_per_repo_max_inflight: int = 4
+    singleflight_enabled: bool = True
+    singleflight_window_seconds: int = 300
+    llm_rate_limit_rps: float = 10.0
+    llm_rate_limit_burst: int = 20
+    github_rate_limit_rps: float = 5.0
+    github_rate_limit_burst: int = 10
+    upstream_max_retries: int = 3
+    upstream_backoff_base_seconds: float = 0.25
+    upstream_circuit_failure_threshold: int = 5
+    upstream_circuit_cooldown_seconds: float = 15.0
 
     token_encryption_key: str = "change-me-in-local-dev"
     api_auth_token: str | None = None

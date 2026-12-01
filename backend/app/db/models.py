@@ -1,11 +1,46 @@
 import uuid
 from datetime import datetime
+from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, DateTime, Float, ForeignKey, Integer, String, Text, Uuid, func
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    WAITING_SINGLEFLIGHT = "waiting_singleflight"
+    COMPLETED = "completed"
+    SUPERSEDED = "superseded"
+    DLQ = "dlq"
+    CANCELLED = "cancelled"
+
+
+class SingleflightStatus(StrEnum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class SingleflightRole(StrEnum):
+    LEADER = "leader"
+    FOLLOWER = "follower"
+    STANDALONE = "standalone"
 
 
 class User(Base):
@@ -170,6 +205,11 @@ class WorkflowRun(Base):
     html_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     jobs: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     logs_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    head_sha: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    log_object_key: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
+    log_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -186,6 +226,9 @@ class AnalysisResult(Base):
     input_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     result_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     model_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    head_sha: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    fencing_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    error_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -521,6 +564,8 @@ class ActionDraft(Base):
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     execution_result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    head_sha: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    fencing_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     meta: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
@@ -538,4 +583,100 @@ class AuditLog(Base):
     status: Mapped[str] = mapped_column(String(80), default="success", index=True)
     request_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     result_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class WebhookDelivery(Base):
+    __tablename__ = "webhook_deliveries"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    delivery_id: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    event_type: Mapped[str] = mapped_column(String(80), index=True)
+    repo_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("repositories.id"), nullable=True, index=True)
+    repo_full_name: Mapped[str] = mapped_column(String(400), index=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    head_sha: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    payload_sha256: Mapped[str] = mapped_column(String(64))
+    log_object_key: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
+    log_size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    log_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(40), default="accepted", index=True)
+    job_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class PRHeadState(Base):
+    __tablename__ = "pr_head_states"
+    __table_args__ = (UniqueConstraint("repo_id", "pr_number", name="uq_pr_head_states_repo_pr"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id"), index=True)
+    pr_number: Mapped[int] = mapped_column(Integer, index=True)
+    latest_head_sha: Mapped[str] = mapped_column(String(120), index=True)
+    fencing_token: Mapped[int] = mapped_column(BigInteger, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), index=True
+    )
+
+
+class SingleflightGroup(Base):
+    __tablename__ = "singleflight_groups"
+    __table_args__ = (UniqueConstraint("error_fingerprint", "window_bucket", name="uq_singleflight_fp_bucket"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    error_fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    window_bucket: Mapped[int] = mapped_column(BigInteger, index=True)
+    normalized_signature: Mapped[str] = mapped_column(Text, default="")
+    leader_job_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(30), default=SingleflightStatus.RUNNING, index=True)
+    hit_count: Mapped[int] = mapped_column(Integer, default=1)
+    saved_llm_calls: Mapped[int] = mapped_column(Integer, default=0)
+    result_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class BackgroundJob(Base):
+    __tablename__ = "background_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id"), index=True)
+    job_type: Mapped[str] = mapped_column(String(80), index=True)
+    delivery_id: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    head_sha: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    fencing_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    workflow_run_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(40), default=JobStatus.QUEUED, index=True)
+    priority: Mapped[int] = mapped_column(Integer, default=100, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    worker_id: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    error_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    singleflight_group_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    singleflight_role: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
+    log_object_key: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    result_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    analysis_result_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dlq_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class StreamEvent(Base):
+    __tablename__ = "stream_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    stream_key: Mapped[str] = mapped_column(String(200), index=True)
+    event_type: Mapped[str] = mapped_column(String(80), index=True)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)

@@ -62,6 +62,7 @@ def configure_environment(db_path: Path, *, use_configured_llm: bool) -> tuple[P
     data_dir = resolved_db.parent / ".data"
     (data_dir / "uploads").mkdir(parents=True, exist_ok=True)
     (data_dir / "repos").mkdir(parents=True, exist_ok=True)
+    (data_dir / "objects").mkdir(parents=True, exist_ok=True)
 
     database_url = f"sqlite:///{resolved_db.as_posix()}"
     os.environ["DATABASE_URL"] = database_url
@@ -73,6 +74,8 @@ def configure_environment(db_path: Path, *, use_configured_llm: bool) -> tuple[P
     os.environ["DEMO_MODE"] = "true"
     os.environ["UPLOAD_DIR"] = str(data_dir / "uploads")
     os.environ["REPO_CHECKOUT_DIR"] = str(data_dir / "repos")
+    os.environ["OBJECT_STORAGE_BACKEND"] = "local"
+    os.environ["OBJECT_STORAGE_DIR"] = str(data_dir / "objects")
 
     if not use_configured_llm:
         os.environ["LLM_API_KEY"] = ""
