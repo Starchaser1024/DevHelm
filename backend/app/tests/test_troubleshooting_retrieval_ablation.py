@@ -202,3 +202,33 @@ def test_search_troubleshooting_db_respects_source_policy_and_fingerprint() -> N
     finally:
         db.close()
         engine.dispose()
+
+
+def test_multiline_error_log_still_matches_single_line_signature_fingerprint() -> None:
+    sig = "ERROR RuntimeError: shift exponent 32 is too large for 32-bit type"
+    fp = scrub_log_text(sig).fingerprint
+    retriever = TroubleshootingRetriever(
+        [
+            TroubleshootingDocument(
+                doc_id="kb-shift",
+                title="Avoid 32-bit shift UB",
+                content="Use 64-bit masks when shift width can reach 32.",
+                source_type="knowledge_file",
+                error_fingerprint=fp,
+            )
+        ]
+    )
+    multiline_log = "\n".join(
+        [
+            f"2026-12-01T10:00:00Z {sig}",
+            '2026-12-01T10:00:01Z File "kernel.cu", line 99: failed compile check',
+        ]
+    )
+    result = retriever.search(
+        TroubleshootingQuery(query_id="multiline", raw_log=multiline_log),
+        mode="hybrid_rrf",
+    )
+    assert result.hits
+    assert result.hits[0].doc_id == "kb-shift"
+    assert result.hits[0].fingerprint_match is True
+    assert "fingerprint" in result.hits[0].channels

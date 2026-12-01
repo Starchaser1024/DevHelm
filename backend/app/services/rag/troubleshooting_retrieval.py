@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import uuid
@@ -296,10 +297,24 @@ class TroubleshootingRetriever:
         scored.sort(key=lambda item: (item[1], item[0].doc.doc_id), reverse=True)
         return scored
 
-    def _fingerprint_matches(self, fingerprint: str) -> list[_IndexedDoc]:
-        if not fingerprint:
+    def _fingerprint_matches(self, scrubbed: ScrubbedLogResult) -> list[_IndexedDoc]:
+        if not scrubbed.fingerprint:
             return []
-        return [row for row in self._indexed if row.fingerprint == fingerprint]
+        line_fps = {
+            hashlib.sha256(line.encode("utf-8")).hexdigest()
+            for line in scrubbed.canonical_signature.splitlines()
+            if line and line != "<EMPTY_LOG>"
+        }
+        exact_matches: list[_IndexedDoc] = []
+        line_matches: list[_IndexedDoc] = []
+        for row in self._indexed:
+            if not row.fingerprint:
+                continue
+            if row.fingerprint == scrubbed.fingerprint:
+                exact_matches.append(row)
+            elif row.fingerprint in line_fps:
+                line_matches.append(row)
+        return [*exact_matches, *line_matches]
 
     def search(
         self,
@@ -348,7 +363,7 @@ class TroubleshootingRetriever:
 
         vector_ranked = self._vector_rank(query_text)
         max_vec = vector_ranked[0][1] if vector_ranked else 1.0
-        fp_matches = self._fingerprint_matches(scrubbed.fingerprint)
+        fp_matches = self._fingerprint_matches(scrubbed)
 
         fused: dict[str, dict[str, Any]] = {}
 
