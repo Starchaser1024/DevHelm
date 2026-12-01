@@ -84,6 +84,7 @@ def _client_context(value: dict[str, Any] | None) -> dict[str, Any]:
         "skill_description_by_tool",
         "tool_budget",
         "review_policy",
+        "max_replans",
     }
     return {key: item for key, item in (value or {}).items() if key not in server_owned}
 

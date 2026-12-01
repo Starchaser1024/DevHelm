@@ -457,20 +457,34 @@ def test_canary_emergency_abort_no_candidate_hijack_and_strict_rollback_targets(
         == 409
     )
 
-    # 4. Re-activating current active baseline while another canary is running clears that canary to ARCHIVED.
+    # 4. Re-activating current active baseline while another canary is running returns that canary to CANDIDATE
+    # (never ARCHIVED), so a subsequent rollback (no-target or explicit target) returns 409 and keeps baseline ACTIVE.
     assert (
         client.post(f"/api/policies/{unact_id}/canary", json={"traffic_percentage": 30}, headers=owner_headers).status_code
         == 200
     )
     r_react = client.post(f"/api/policies/{baseline_id}/activate", json={"note": "clear canary"}, headers=owner_headers)
     assert r_react.status_code == 200
-    assert client.get(f"/api/policies/{unact_id}", headers=viewer_headers).json()["status"] == "archived"
+    assert client.get(f"/api/policies/{unact_id}", headers=viewer_headers).json()["status"] == "candidate"
     assert (
         client.get("/api/policies/active", params={"repo_id": str(repo.id)}, headers=viewer_headers).json()[
             "canary_policy"
         ]
         is None
     )
+    assert (
+        client.post("/api/policies/rollback", json={"repo_id": str(repo.id), "reason": "no archived"}, headers=owner_headers).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/policies/rollback",
+            json={"repo_id": str(repo.id), "target_version_id": unact_id, "reason": "never active"},
+            headers=owner_headers,
+        ).status_code
+        == 409
+    )
+    assert client.get(f"/api/policies/{baseline_id}", headers=viewer_headers).json()["status"] == "active"
 
     # 5. Global policy inheritance returns consistent scope_key and non-null active_policy for repo without override.
     r_glob = client.post(
@@ -617,9 +631,15 @@ async def test_runtime_policy_wired_into_evals_chat_workflow_and_tool_budget(pol
     pr_wf_res = await task_runners["pr_review"](pr_task, spec, wf_context)
     assert pr_wf_res.output["blocking_findings"] == []
 
-    # 3. ChatAgent honors tool_budget.tool_repeat_fuse_limit and _client_context strips spoofed policy keys.
-    stripped = _client_context({"tool_budget": {"tool_repeat_fuse_limit": 6}, "review_policy": {}, "ok": 1})
+    # 3. ChatAgent honors tool_budget.tool_repeat_fuse_limit, WorkflowOrchestrator clamps max_replans to policy cap,
+    # and _client_context strips spoofed policy keys including max_replans.
+    stripped = _client_context(
+        {"tool_budget": {"tool_repeat_fuse_limit": 6}, "review_policy": {}, "max_replans": 5, "ok": 1}
+    )
     assert stripped == {"ok": 1}
+    assert orchestrator._max_replans({**wf_context, "max_replans": 5}, allow_replan=True) == 3
+    assert orchestrator._max_replans({"tool_budget": {"workflow_max_replan_rounds": 1}, "max_replans": 5}, allow_replan=True) == 1
+    assert orchestrator._max_replans({"max_replans": 2}, allow_replan=True) == 2
 
     agent = ChatAgent(model=None)
     state = {

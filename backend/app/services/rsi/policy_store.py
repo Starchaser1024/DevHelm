@@ -262,8 +262,15 @@ def activate_policy_version(
         return target
 
     now = datetime.now(UTC)
+    archived_ids: list[str] = []
+    cleared_canary_ids: list[str] = []
     for row in existing_live:
-        row.status = PolicyVersionStatus.ARCHIVED
+        if row.status == PolicyVersionStatus.ACTIVE:
+            row.status = PolicyVersionStatus.ARCHIVED
+            archived_ids.append(str(row.id))
+        else:
+            row.status = PolicyVersionStatus.CANDIDATE
+            cleared_canary_ids.append(str(row.id))
         row.traffic_percentage = 0
 
     target.status = PolicyVersionStatus.ACTIVE
@@ -279,7 +286,11 @@ def activate_policy_version(
         action="policy.version.activate",
         target_type="policy_version",
         target_id=str(target.id),
-        request_json={"note": note, "archived_ids": [str(row.id) for row in existing_live]},
+        request_json={
+            "note": note,
+            "archived_ids": archived_ids,
+            "cleared_canary_ids": cleared_canary_ids,
+        },
         result_json={"scope_key": target.scope_key, "version_number": target.version_number},
     )
     db.commit()
@@ -353,7 +364,7 @@ def rollback_policy_version(
             raise PolicyStateError("Cross-scope policy rollback is forbidden")
         if target.id == current_active.id:
             raise PolicyStateError("Target policy version is already active with no canary to abort")
-        if target.status != PolicyVersionStatus.ARCHIVED:
+        if target.status != PolicyVersionStatus.ARCHIVED or target.activated_at is None:
             raise PolicyStateError(
                 f"Rollback target must be a previously active archived version (got status={target.status})"
             )
@@ -364,6 +375,7 @@ def rollback_policy_version(
                 candidate_parent is not None
                 and candidate_parent.scope_key == scope_key
                 and candidate_parent.status == PolicyVersionStatus.ARCHIVED
+                and candidate_parent.activated_at is not None
             ):
                 target = candidate_parent
         if target is None:
@@ -373,6 +385,7 @@ def rollback_policy_version(
                     PolicyVersion.scope_key == scope_key,
                     PolicyVersion.id != current_active.id,
                     PolicyVersion.status == PolicyVersionStatus.ARCHIVED,
+                    PolicyVersion.activated_at.is_not(None),
                 )
                 .order_by(PolicyVersion.activated_at.desc(), PolicyVersion.version_number.desc())
                 .first()

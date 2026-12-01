@@ -298,12 +298,23 @@ class WorkflowOrchestrator(BaseAgent):
         if not allow_replan or context.get("disable_replan"):
             return 0
         tool_budget = context.get("tool_budget") if isinstance(context.get("tool_budget"), dict) else {}
-        default_replans = tool_budget.get("workflow_max_replan_rounds", 1)
+        if tool_budget.get("workflow_max_replan_rounds") is not None:
+            try:
+                policy_cap = max(0, min(5, int(tool_budget["workflow_max_replan_rounds"])))
+            except (TypeError, ValueError):
+                policy_cap = 1
+            if "max_replans" in context:
+                try:
+                    requested = max(0, int(context["max_replans"]))
+                except (TypeError, ValueError):
+                    return policy_cap
+                return min(policy_cap, requested)
+            return policy_cap
         try:
-            requested = int(context.get("max_replans", default_replans))
+            requested = int(context.get("max_replans", 1))
         except (TypeError, ValueError):
             requested = 1
-        return max(0, min(5, requested))
+        return max(0, min(2, requested))
 
     def _replan_reason(self, results: list[WorkflowTaskResult], observation: WorkflowObservation) -> str | None:
         fixable_findings = {
