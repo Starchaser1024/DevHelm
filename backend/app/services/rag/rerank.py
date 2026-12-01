@@ -154,9 +154,9 @@ def rerank_documents(
         return []
     working = candidates
     if stale_policy == "filter":
-        fresh = [item for item in candidates if not is_stale_document(item.get("metadata"))]
-        if fresh:
-            working = fresh
+        working = [item for item in candidates if not is_stale_document(item.get("metadata"))]
+        if not working:
+            return []
     top_n = min(max(settings.rag_rerank_top_n, limit), len(working))
     head = working[:top_n]
     tail = working[top_n:]

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.verifier import SandboxPolicy, VerificationTransition
 from app.services.evals.recall_ablation import RecallAblationReport
@@ -18,6 +19,19 @@ class BenchVerificationSpec(BaseModel):
     candidate_command: list[str] | None = None
     policy: SandboxPolicy = Field(default_factory=SandboxPolicy)
     http_report: dict[str, Any] | None = None
+
+    @field_validator("harness_rel_dir")
+    @classmethod
+    def _validate_harness_rel_dir(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.replace("\\", "/").strip()
+        if not normalized:
+            return None
+        pure = PurePosixPath(normalized)
+        if pure.is_absolute() or ".." in pure.parts or (len(normalized) >= 2 and normalized[1] == ":"):
+            raise ValueError(f"Unsafe harness_rel_dir path: {value!r}")
+        return pure.as_posix()
 
 
 class BenchCaseInput(BaseModel):

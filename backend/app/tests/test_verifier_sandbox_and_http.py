@@ -211,3 +211,75 @@ def test_http_behavioral_verifier_adapts_change_verifier_v1_report() -> None:
     assert draft_receipt.should_block_p1 is False
     assert not draft_receipt.blocking_findings
     assert len(draft_receipt.evidence_gaps) == 1
+
+    mixed_report = {
+        **base_report,
+        "checks": [
+            {
+                "id": "kept-endpoint",
+                "name": "Existing endpoint unchanged",
+                "category": "existing_behavior",
+                "classification": {"code": "kept", "label": "保持一致", "reason": "both passed"},
+                "diff_summary": "HTTP 200 -> HTTP 200",
+            },
+            {
+                "id": "legacy-broken",
+                "name": "Legacy pre-existing failure",
+                "category": "existing_behavior",
+                "classification": {"code": "pre_existing", "label": "原有问题", "reason": "both failed"},
+                "diff_summary": "HTTP 500 -> HTTP 500",
+            },
+        ],
+    }
+    mixed_receipt = verifier.verify(mixed_report)
+    assert mixed_receipt.should_block_p1 is False
+    assert any(gap["category"] == "pre_existing_failure" for gap in mixed_receipt.evidence_gaps)
+
+
+def test_sandbox_isolates_baseline_and_candidate_tmp_and_overwrites_readonly_source(tmp_path: Path) -> None:
+    source_dir = tmp_path / "ro_src"
+    source_dir.mkdir()
+    ro_file = source_dir / "config.txt"
+    ro_file.write_text("old", encoding="utf-8")
+    ro_file.chmod(0o444)
+
+    verifier = SandboxCommandVerifier()
+    # Script writes a marker into TMPDIR on first run and exits 1; if baseline and candidate
+    # shared TMPDIR, candidate would see the marker and falsely report red_to_green.
+    stateful_script = (
+        "import os, pathlib, sys\n"
+        "marker = pathlib.Path(os.environ['TMPDIR']) / 'seen.flag'\n"
+        "assert pathlib.Path('config.txt').read_text() == 'overridden'\n"
+        "if marker.exists(): sys.exit(0)\n"
+        "marker.write_text('1')\n"
+        "sys.exit(1)\n"
+    )
+    try:
+        receipt = verifier.verify(
+            SandboxCommandSpec(
+                name="cross-phase-isolation",
+                source_dir=str(source_dir),
+                staged_files={"config.txt": "overridden", "check.py": stateful_script},
+                baseline_command=[sys.executable, "check.py"],
+                candidate_command=[sys.executable, "check.py"],
+                policy=SandboxPolicy(timeout_seconds=5.0, readonly_inputs=True),
+            )
+        )
+        assert receipt.transition == "pre_existing"
+        assert receipt.should_block_p1 is False
+    finally:
+        ro_file.chmod(0o600)
+
+
+def test_sandbox_bounds_child_stdout_memory_capture() -> None:
+    verifier = SandboxCommandVerifier()
+    receipt = verifier.verify(
+        SandboxCommandSpec(
+            name="bounded-stdout",
+            candidate_command=[sys.executable, "-c", "print('A' * 200000)"],
+            policy=SandboxPolicy(timeout_seconds=5.0, max_output_bytes=2048),
+        )
+    )
+    assert receipt.status == "passed"
+    assert receipt.candidate_receipt is not None
+    assert len(receipt.candidate_receipt.stdout_excerpt) <= 900

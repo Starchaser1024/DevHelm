@@ -232,3 +232,55 @@ def test_multiline_error_log_still_matches_single_line_signature_fingerprint() -
     assert result.hits[0].doc_id == "kb-shift"
     assert result.hits[0].fingerprint_match is True
     assert "fingerprint" in result.hits[0].channels
+
+
+def test_rerank_filter_policy_returns_empty_when_all_candidates_are_stale() -> None:
+    stale_only = [
+        {
+            "id": "stale-1",
+            "title": "Outdated doc",
+            "snippet": "ExpiredSignatureError token refresh",
+            "score": 0.96,
+            "keyword_score": 0.96,
+            "vector_score": 0.96,
+            "metadata": {"stale": True},
+        }
+    ]
+    assert rerank_documents("ExpiredSignatureError", stale_only, limit=5, stale_policy="filter") == []
+
+
+def test_search_troubleshooting_db_handles_whitespace_only_title_and_content() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    try:
+        repo = Repository(owner="acme", name="svc", full_name=f"acme/ws-{uuid.uuid4().hex[:6]}")
+        db.add(repo)
+        db.flush()
+        db.add_all(
+            [
+                Document(
+                    repo_id=repo.id,
+                    source_type="issue",
+                    source_id=uuid.uuid4(),
+                    title="   ",
+                    content="   \n\t  ",
+                    meta={},
+                ),
+                Document(
+                    repo_id=repo.id,
+                    source_type="issue",
+                    source_id=uuid.uuid4(),
+                    title="Valid Redis issue",
+                    content="Redis WATCH transaction failure",
+                    meta={},
+                ),
+            ]
+        )
+        db.commit()
+        result = search_troubleshooting_db(db, repo.id, "ERROR Redis WATCH transaction failure", mode="hybrid_rerank")
+        assert result.hits
+        assert result.hits[0].title == "Valid Redis issue"
+    finally:
+        db.close()
+        engine.dispose()

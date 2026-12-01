@@ -735,11 +735,12 @@ def evaluate_diff_and_context_risks(
     if failed_ci:
         ci_citations = build_ci_citations(ci_summary or {}, failed_ci)
         if ci_exonerated_by_verifier:
-            gap_category = (
-                "pre_existing_ci_failure"
-                if verifier_eval["has_pre_existing_failure"]
-                else "unverifiable_ci_failure"
-            )
+            if verifier_eval["has_pre_existing_failure"]:
+                gap_category = "pre_existing_ci_failure"
+            elif verifier_eval["has_unverifiable_receipt"]:
+                gap_category = "unverifiable_ci_failure"
+            else:
+                gap_category = "ci_pending_after_local_pass"
             evidence_gaps.append(
                 {
                     "gap_id": f"gap-ci-nonblocking-{failed_ci}",

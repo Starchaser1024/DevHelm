@@ -143,3 +143,31 @@ async def test_ci_debug_agent_respects_pre_existing_and_unverifiable_receipts() 
     assert "pre_existing" in validated.blocking_reason
     assert any("Known baseline flake" in cause for cause in validated.possible_causes)
     assert all("Stale legacy note" not in cause for cause in validated.possible_causes)
+
+
+@pytest.mark.asyncio
+async def test_pr_review_marks_local_sandbox_pass_after_failed_ci_with_accurate_gap_category() -> None:
+    verifier = SandboxCommandVerifier()
+    passed = verifier.verify(
+        SandboxCommandSpec(
+            name="local-repro-pass",
+            staged_files={"buggy.py": "assert False\n", "fixed.py": "assert True\n"},
+            baseline_command=[sys.executable, "buggy.py"],
+            candidate_command=[sys.executable, "fixed.py"],
+        )
+    )
+    agent = PRReviewAgent(llm=_NoopLLM())  # type: ignore[arg-type]
+    output = await agent.run(
+        _sample_pr(),
+        {
+            "ci_summary": {
+                "recent_runs": 1,
+                "failed_runs": 1,
+                "failed": [{"run_id": "ci-12", "name": "ci", "conclusion": "failure", "logs_text": "ERROR flaky"}],
+            },
+            "verification_receipts": [passed.model_dump()],
+        },
+    )
+    validated = PRReviewOutput.model_validate(output)
+    assert not validated.blocking_findings
+    assert any(gap.category == "ci_pending_after_local_pass" for gap in validated.evidence_gaps)

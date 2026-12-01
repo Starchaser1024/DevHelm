@@ -6,10 +6,11 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 from app.schemas.verifier import (
     CommandExecutionReceipt,
@@ -131,11 +132,33 @@ def _stage_sandbox_workspace(
         target = (inputs_dir / rel_path).resolve()
         target.relative_to(resolved_inputs)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            os.chmod(target, 0o600)
         target.write_text(content, encoding="utf-8")
 
     if readonly_inputs:
         _chmod_tree_readonly(inputs_dir)
     return inputs_dir, scratch_tmp
+
+
+def _drain_stream_bounded(stream: IO[bytes] | None, max_bytes: int, sink: bytearray) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            remaining = max_bytes - len(sink)
+            if remaining > 0:
+                sink.extend(chunk[:remaining])
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def _build_sandbox_env(policy: SandboxPolicy, scratch_tmp: Path) -> dict[str, str]:
@@ -200,8 +223,8 @@ class SandboxCommandVerifier:
         timed_out = False
         launch_error: str | None = None
         exit_code: int | None = None
-        stdout_bytes = b""
-        stderr_bytes = b""
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
 
         try:
             proc = subprocess.Popen(
@@ -214,24 +237,35 @@ class SandboxCommandVerifier:
                 start_new_session=True,
                 preexec_fn=_make_rlimit_preexec(policy.memory_limit_mb),
             )
+            out_thread = threading.Thread(
+                target=_drain_stream_bounded,
+                args=(proc.stdout, policy.max_output_bytes, stdout_buf),
+                daemon=True,
+            )
+            err_thread = threading.Thread(
+                target=_drain_stream_bounded,
+                args=(proc.stderr, policy.max_output_bytes, stderr_buf),
+                daemon=True,
+            )
+            out_thread.start()
+            err_thread.start()
             try:
-                stdout_bytes, stderr_bytes = proc.communicate(timeout=policy.timeout_seconds)
-                exit_code = proc.returncode
+                exit_code = proc.wait(timeout=policy.timeout_seconds)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                stdout_bytes, stderr_bytes = proc.communicate()
+                proc.wait()
+            out_thread.join(timeout=2.0)
+            err_thread.join(timeout=2.0)
         except OSError as exc:
             launch_error = f"{type(exc).__name__}: {exc}"
 
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        bounded_stdout = stdout_bytes[: policy.max_output_bytes]
-        bounded_stderr = stderr_bytes[: policy.max_output_bytes]
-        clean_stdout = sanitize_ci_log(bounded_stdout.decode("utf-8", errors="replace"))
-        clean_stderr = sanitize_ci_log(bounded_stderr.decode("utf-8", errors="replace"))
+        clean_stdout = sanitize_ci_log(bytes(stdout_buf).decode("utf-8", errors="replace"))
+        clean_stderr = sanitize_ci_log(bytes(stderr_buf).decode("utf-8", errors="replace"))
 
         stdout_sha256 = hashlib.sha256(clean_stdout.encode("utf-8")).hexdigest()
         stderr_sha256 = hashlib.sha256(clean_stderr.encode("utf-8")).hexdigest()
@@ -273,9 +307,21 @@ class SandboxCommandVerifier:
         raw_tmp = tempfile.mkdtemp(prefix="devhelm-sandbox-")
         sandbox_root = Path(raw_tmp)
         try:
+            # Stage baseline and candidate in separate sandboxes so TMPDIR/HOME or writable
+            # file mutations during baseline can never contaminate the candidate phase.
             try:
-                inputs_dir, scratch_tmp = _stage_sandbox_workspace(
-                    sandbox_root,
+                baseline_dirs = (
+                    _stage_sandbox_workspace(
+                        sandbox_root / "baseline",
+                        source_dir=parsed.source_dir,
+                        staged_files=parsed.staged_files,
+                        readonly_inputs=parsed.policy.readonly_inputs,
+                    )
+                    if parsed.baseline_command is not None
+                    else None
+                )
+                candidate_inputs_dir, candidate_tmp = _stage_sandbox_workspace(
+                    sandbox_root / "candidate",
                     source_dir=parsed.source_dir,
                     staged_files=parsed.staged_files,
                     readonly_inputs=parsed.policy.readonly_inputs,
@@ -317,18 +363,18 @@ class SandboxCommandVerifier:
                 self._run_phase(
                     phase="baseline",
                     command=parsed.baseline_command,
-                    cwd=inputs_dir,
-                    scratch_tmp=scratch_tmp,
+                    cwd=baseline_dirs[0],
+                    scratch_tmp=baseline_dirs[1],
                     policy=parsed.policy,
                 )
-                if parsed.baseline_command is not None
+                if parsed.baseline_command is not None and baseline_dirs is not None
                 else None
             )
             candidate_receipt = self._run_phase(
                 phase="candidate",
                 command=parsed.candidate_command,
-                cwd=inputs_dir,
-                scratch_tmp=scratch_tmp,
+                cwd=candidate_inputs_dir,
+                scratch_tmp=candidate_tmp,
                 policy=parsed.policy,
             )
             return self._classify_receipts(parsed, baseline_receipt, candidate_receipt)

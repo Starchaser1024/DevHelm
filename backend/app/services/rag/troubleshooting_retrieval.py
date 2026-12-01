@@ -511,11 +511,13 @@ def search_troubleshooting_db(
     docs: list[TroubleshootingDocument] = []
     for row in rows:
         meta = dict(row.meta or {})
+        clean_title = (row.title or "").strip() or str(row.id)
+        clean_content = (row.content or "").strip() or clean_title
         docs.append(
             TroubleshootingDocument(
                 doc_id=str(row.id),
-                title=row.title or str(row.id),
-                content=row.content or row.title or str(row.id),
+                title=clean_title,
+                content=clean_content,
                 source_type=row.source_type,
                 path=str(meta.get("path")) if meta.get("path") else None,
                 labels=[str(x) for x in meta.get("labels") or []],

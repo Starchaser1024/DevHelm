@@ -80,6 +80,34 @@ class HTTPBehavioralVerifier:
         blocking_findings = list(evaluated["blocking_findings"])
         evidence_gaps = list(evaluated["evidence_gaps"])
 
+        if pre_existing_ids:
+            pre_anchors: list[EvidenceAnchor] = []
+            for check_id in pre_existing_ids:
+                locator = f"check:{check_id}"
+                pre_anchor = EvidenceAnchor(
+                    source_type="acceptance_report",
+                    locator=locator,
+                    title=f"基线既有失败检查项：{check_id}",
+                    snippet=f"检查项 `{check_id}` 在修改前与修改后均失败（pre_existing），非本次变更引入。",
+                    sha256=report_sha256,
+                    version_ref=f"rule:v{summary_model.rule_version}@run:{summary_model.run_id}",
+                )
+                pre_anchors.append(pre_anchor)
+                if locator not in seen_locators:
+                    seen_locators.add(locator)
+                    anchors.append(pre_anchor)
+                evidence_gaps.append(
+                    {
+                        "gap_id": f"gap-preexisting-{check_id}",
+                        "category": "pre_existing_failure",
+                        "title": f"基线已存在行为验收失败：{check_id}",
+                        "description": f"检查项 `{check_id}` 在 baseline 与 candidate 均失败（pre_existing），不作为本 PR P1 阻塞。",
+                        "required_evidence": "确认该基线问题已单独建单跟踪，无需阻断当前 PR。",
+                        "locator": locator,
+                        "citations": [pre_anchor.to_pr_citation_dict()],
+                    }
+                )
+
         if rule_status != "confirmed":
             status: VerificationStatus = "unverifiable"
             transition: VerificationTransition = "unverifiable"
