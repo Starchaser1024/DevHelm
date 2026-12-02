@@ -13,6 +13,7 @@ from app.schemas.devhelm_bench import (
     BenchVerificationSpec,
 )
 from app.services.evals.devhelm_bench import (
+    _predict_root_cause_top3,
     format_bench_report_markdown,
     format_bench_report_text,
     run_devhelm_bench,
@@ -290,4 +291,121 @@ def test_run_devhelm_bench_cli_monochrome_and_json_output(tmp_path: Path) -> Non
     assert parsed["case_count"] == 2
     assert parsed["redaction_violations"] == 0
     assert out_json.is_file()
+
+
+@pytest.mark.parametrize(
+    ("expected_category", "title", "raw_log", "failure_type"),
+    [
+        (
+            "build",
+            "Fix Vite TypeScript bundle null check",
+            "ERROR TS2322: tsc compilation failed during vite build with type error",
+            "build",
+        ),
+        (
+            "dependency",
+            "Update optional wheel dependency guard",
+            "ERROR ModuleNotFoundError: No module named 'native_ext' after pip install lockfile drift",
+            "dependency",
+        ),
+        (
+            "lint",
+            "Fix CI style check on empty import",
+            "ERROR ruff check failed: unused import F401 violated lint formatter rule",
+            "lint",
+        ),
+        (
+            "permission",
+            "Enforce RBAC scope on token route",
+            "ERROR HTTP 403 Forbidden: permission denied by RBAC authorization guard",
+            "permission",
+        ),
+        (
+            "environment",
+            "Handle unset signing key in CI matrix",
+            "ERROR KeyError: required environment variable APP_KEY not set in workflow env",
+            "environment",
+        ),
+        (
+            "test",
+            "Fix fixture teardown ordering",
+            "FAILED unit test contract: scope-widened fixture teardown assertion failed",
+            "test",
+        ),
+    ],
+)
+def test_predict_root_cause_ranks_generic_ci_categories_on_equal_footing(
+    expected_category: str,
+    title: str,
+    raw_log: str,
+    failure_type: str,
+) -> None:
+    case = BenchCase(
+        case_id=f"generic-{expected_category}",
+        repo="example/repo",
+        title=title,
+        raw_ci_log=raw_log,
+        ground_truth=BenchCaseGroundTruth(
+            root_cause_category=expected_category,
+            pr_introduced=False,
+            should_block=False,
+        ),
+    )
+    predicted = _predict_root_cause_top3(
+        case.to_blind_input(),
+        retrieval_hits=[],
+        ci_debug={"failure_type": failure_type, "first_error": raw_log, "root_cause": "", "possible_causes": []},
+    )
+    assert predicted
+    assert predicted[0] == expected_category
+
+
+def test_predict_root_cause_preserves_specialized_categories_over_generic_test_and_skips_unknown() -> None:
+    specialized = BenchCase(
+        case_id="spec-redis-race",
+        repo="example/repo",
+        title="Arbitrate concurrent Redis writes",
+        raw_ci_log="ERROR AssertionError: concurrent RedisStorage transaction race overwrote owner lock",
+        ground_truth=BenchCaseGroundTruth(
+            root_cause_category="concurrency_transaction_race",
+            pr_introduced=True,
+            should_block=True,
+        ),
+    )
+    predicted = _predict_root_cause_top3(
+        specialized.to_blind_input(),
+        retrieval_hits=[
+            {
+                "title": "Arbitrate concurrent Redis writes with WATCH/MULTI/EXEC",
+                "snippet": "Prevent concurrent transaction races with atomic Redis locks.",
+                "stale": False,
+            }
+        ],
+        ci_debug={
+            "failure_type": "test",
+            "first_error": specialized.raw_ci_log,
+            "root_cause": "unit test failed",
+            "possible_causes": [],
+        },
+    )
+    assert predicted[0] == "concurrency_transaction_race"
+
+    unknown_case = BenchCase(
+        case_id="unknown-log",
+        repo="example/repo",
+        title="Opaque failure",
+        raw_ci_log="exit code 1",
+        ground_truth=BenchCaseGroundTruth(
+            root_cause_category="test",
+            pr_introduced=False,
+            should_block=False,
+        ),
+    )
+    unknown_pred = _predict_root_cause_top3(
+        unknown_case.to_blind_input(),
+        retrieval_hits=[],
+        ci_debug={"failure_type": "unknown", "first_error": "exit code 1", "root_cause": "", "possible_causes": []},
+    )
+    assert "unknown" not in unknown_pred
+
 
