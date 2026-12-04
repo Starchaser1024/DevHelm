@@ -99,7 +99,24 @@ _ROOT_CAUSE_SIGNAL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("secret_or_config_precedence", ("secret", "credential", "precedence", "duplicate", "override")),
     ("pre_existing_ci_failure", ("pre-existing", "baseline", "already failing", "unrelated")),
     ("infra_timeout_unverifiable", ("timeout", "timed out", "connection refused", "unreachable")),
+    ("build", ("build failed", "compilation", "compile error", "nvcc", "tsc", "webpack", "vite", "rollup", "bundler", "type error", "static_assert", "mypy")),
+    ("dependency", ("dependency", "modulenotfounderror", "importerror", "cannot find module", "pip install", "npm err", "lockfile", "wheel", "no matching distribution")),
+    ("lint", ("ruff", "eslint", "flake8", "biome", "lint", "formatter", "unused import")),
+    ("permission", ("permission", "forbidden", "eacces", "unauthorized", "rbac", "403")),
+    ("environment", ("environment variable", "missing env", "not set", "env var", "workflow env")),
+    ("test", ("unit test", "fixture", "contract", "teardown", "test failed", "tests failed", "failed tests")),
 )
+
+# Corroborating prior weight for CIDebugAgent's generic failure_type classification.
+# Narrower CI classes get a stronger boost; "test" stays modest so specialized fault categories win when evidenced.
+_CI_FAILURE_TYPE_BONUS: dict[str, float] = {
+    "build": 1.5,
+    "dependency": 1.5,
+    "lint": 1.5,
+    "permission": 1.5,
+    "environment": 1.5,
+    "test": 0.75,
+}
 
 
 class _OfflineNoopLLM:
@@ -223,6 +240,7 @@ def _predict_root_cause_top3(
         ]
     ).lower()
 
+    fallback_type = str(ci_debug.get("failure_type") or "").strip().lower()
     scored_rules: list[tuple[float, str]] = []
     for category, keywords in _ROOT_CAUSE_SIGNAL_RULES:
         score = (
@@ -231,13 +249,14 @@ def _predict_root_cause_top3(
             + 0.75 * sum(1 for kw in keywords if kw in kb_rest_text)
             + 1.0 * sum(1 for kw in keywords if kw in context_text)
         )
+        if category == fallback_type:
+            score += _CI_FAILURE_TYPE_BONUS.get(category, 0.0)
         if score > 0.0:
             scored_rules.append((score, category))
     scored_rules.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
 
     ranked_categories = [category for _score, category in scored_rules[:3]]
-    fallback_type = str(ci_debug.get("failure_type") or "").strip()
-    if fallback_type and fallback_type not in ranked_categories and len(ranked_categories) < 3:
+    if fallback_type and fallback_type != "unknown" and fallback_type not in ranked_categories and len(ranked_categories) < 3:
         ranked_categories.append(fallback_type)
     return ranked_categories[:3]
 

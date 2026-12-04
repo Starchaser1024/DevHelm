@@ -100,31 +100,42 @@ python3 scripts/load_test_webhook.py \
   --storm-prs 200 --storm-llm-ms 500
 ```
 
-### 2. Stage 2：库外 22 条真实开源案卷评测与召回消融（`scripts/run_devhelm_bench.py`）
+### 2. Stage 2：库外 96 条真实开源案卷评测与召回消融（`scripts/run_devhelm_bench.py`）
 
-测试说明：数据集位于仓库外（`$DEVHELM_BENCH_DIR`，严禁提交进本仓库），包含来自 11 个公开开源仓库（`sglang`、`FBGEMM`、`DeepSpeed`、`exllamav2`、`deer-flow`、`agentscope`、`hermes-agent`、`haystack`、`langroid`、`dspy`、`PiDeck`）的 22 条脱敏案卷（`dataset_sha256=0803cce3fe1a1642`，脱敏校验 `0` 违规）。运行模式为 `deterministic_offline`（128 维确定性哈希向量、`NoopLLM`、真实 `linux_unshare_net` 隔离沙盒）。
+测试说明：数据集位于仓库外（`$DEVHELM_BENCH_DIR`，严禁提交进本仓库），包含来自 30 个公开开源仓库（`sglang`、`FBGEMM`、`DeepSpeed`、`exllamav2`、`deer-flow`、`agentscope`、`hermes-agent`、`haystack`、`langroid`、`dspy`、`PiDeck`、`vllm`、`fastapi`、`pydantic`、`httpx`、`redis-py`、`pytest`、`transformers`、`aiohttp`、`vite`、`ruff`、`llama_index`、`pydantic-ai`、`starlette`、`flask`、`celery`、`langchain`、`scikit-learn`、`openai-python`、`requests`）的 96 条脱敏案卷（`dataset_sha256=4f9deebbd62a4ec9`，覆盖 17 类故障类型，脱敏校验 `0` 违规），知识库包含 88 篇零 oracle 元数据文档（含 22 篇 `stale=True` 过期手册、30 篇 CI 干扰文档与 6 篇排除在 RAG 外的 `workspace_file`）。离线主评测模式为 `deterministic_offline`（128 维确定性哈希向量、`NoopLLM`、真实 `linux_unshare_net` 隔离沙盒 88 条 + `HTTPBehavioralVerifier` 8 条）。
 
 | 指标 | 实测值 |
 | --- | --- |
-| 根因命中率 Hit@1 / Hit@3（盲态无标签输入 + `CIDebugAgent`） | `1.0000` / `1.0000`（22/22） |
-| 误阻断率（基线静态规则 -> 接入 Verifier 收据门禁） | `1.0000` -> `0.0588`（`-0.9412`） |
-| 阻塞精确率（基线静态规则 -> 接入 Verifier 收据门禁） | `0.2273` -> `0.8333`（`+0.6060`） |
-| 沙盒 `RED -> GREEN` Pass@1 | `1.0000`（14/14 修复案卷） |
-| 沙盒状态迁移准确率 | `1.0000`（22/22） |
-| 平均日志 Token（原始 -> 清洗后） | `1168.9` -> `137.1`（`-88.3%`） |
-| 端到端单案卷耗时 P50 / P95 / Mean | `95.29 ms` / `1166.30 ms` / `340.25 ms` |
+| 根因命中率 Hit@1 / Hit@3（17 类故障，盲态无标签输入 + `CIDebugAgent`） | `0.6146` / `0.8750`（`59/96` / `84/96`） |
+| 误阻断率（基线静态规则 -> 接入 Verifier 收据门禁） | `1.0000` -> `0.1549`（`-0.8451`） |
+| 阻塞精确率（基线静态规则 -> 接入 Verifier 收据门禁） | `0.2604` -> `0.6944`（`+0.4340`） |
+| 沙盒 `RED -> GREEN` Pass@1 | `1.0000`（`52/52` 沙盒修复案卷；另 3 条 HTTP 行为修复案卷全匹配） |
+| 沙盒状态迁移准确率 | `1.0000`（`88/88` 沙盒案卷） |
+| 平均日志 Token（原始 -> 清洗后） | `1074.9` -> `138.8`（`-87.1%`） |
+| 端到端单案卷耗时 P50 / P95 / Mean | `100.62 ms` / `767.53 ms` / `192.48 ms` |
 | 外部 API 费用（离线模式） | `$0.0000` |
 
-四模式召回消融（`top_k=5`，`excluded_non_rag_sources=2` 验证实时源码不进 RAG）：
+四模式召回消融（96 条，`top_k=5`，`excluded_non_rag_sources=6` 验证实时源码不进 RAG）：
 
-| 模式 | Recall@1 | Recall@3 | Recall@5 | MRR | Stale@5 | Raw Tok | Eff Tok | Token 压缩 | P95 (ms) |
+| 模式（向量通道） | Recall@1 | Recall@3 | Recall@5 | MRR | Stale@5 | Raw Tok | Eff Tok | Token 压缩 | P95 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `raw_bm25` | `0.9091` | `1.0000` | `1.0000` | `0.9545` | `0.2000` | `1190.5` | `1190.5` | `0.0%` | `20.42` |
-| `scrubbed_bm25` | `0.9545` | `1.0000` | `1.0000` | `0.9773` | `0.3000` | `1190.5` | `201.6` | `83.1%` | `7.38` |
-| `hybrid_rrf` | `0.7273` | `1.0000` | `1.0000` | `0.8636` | `0.1909` | `1190.5` | `201.6` | `83.1%` | `8.39` |
-| `hybrid_rerank` | `1.0000` | `1.0000` | `1.0000` | `1.0000` | `0.0000` | `1190.5` | `201.6` | `83.1%` | `11.00` |
+| `raw_bm25`（词法基线） | `0.4688` | `0.6875` | `0.7917` | `0.5946` | `0.1354` | `1095.4` | `1095.4` | `0.0%` | `43.33` |
+| `scrubbed_bm25`（清洗后词法） | `0.5833` | `0.8125` | `0.8333` | `0.6974` | `0.3104` | `1095.4` | `201.2` | `81.6%` | `12.24` |
+| `hybrid_rrf`（128d 哈希） | `0.4688` | `0.6771` | `0.7604` | `0.5795` | `0.2104` | `1095.4` | `201.2` | `81.6%` | `15.02` |
+| `hybrid_rerank`（128d 哈希） | `0.6250` | `0.7917` | `0.8438` | `0.7099` | `0.0000` | `1095.4` | `201.2` | `81.6%` | `18.65` |
+| `hybrid_rrf`（`Qwen3-Embedding-0.6B` 1024d） | `0.5625` | `0.8542` | `0.9167` | `0.7115` | `0.2917` | `1095.4` | `201.2` | `81.6%` | `29.89`* |
+| `hybrid_rerank`（`Qwen3-Embedding-0.6B` 1024d） | `0.7500` | `0.9167` | `0.9479` | `0.8227` | `0.0000` | `1095.4` | `201.2` | `81.6%` | `34.22`* |
 
-一键复现：
+纯向量通道对照（Cosine Only，96 条，验证稠密语义向量与 Stale 过滤的独立增益；`Qwen/Qwen3-Embedding-0.6B` fp16 在本地 NVIDIA GeForce RTX 3060 12GB 实跑，单条查询 GPU 编码 P50 `79.13 ms` / P95 `88.28 ms`，上表 `*` 为检索阶段耗时不含编码）：
+
+| 纯向量通道 | Recall@1 | Recall@3 | Recall@5 | MRR | Stale@5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `deterministic_128d`（未过滤） | `0.1458` | `0.4167` | `0.4792` | `0.2727` | `0.2104` |
+| `deterministic_128d`（`stale_policy=filter`） | `0.2292` | `0.4479` | `0.5104` | `0.3387` | `0.0000` |
+| `Qwen/Qwen3-Embedding-0.6B` 1024d（未过滤） | `0.5104` | `0.8333` | `0.8854` | `0.6724` | `0.3417` |
+| `Qwen/Qwen3-Embedding-0.6B` 1024d（`stale_policy=filter`） | `0.7917` | `0.8646` | `0.8958` | `0.8290` | `0.0000` |
+
+一键复现（离线确定性模式）：
 
 ```bash
 python3 scripts/run_devhelm_bench.py \
@@ -135,18 +146,20 @@ python3 scripts/run_devhelm_bench.py \
 
 ### 3. Stage 3：严格分折离线策略进化与 Pareto 门禁（`scripts/run_policy_evolution.py`）
 
-测试说明：在同一库外 22 条数据集上采用确定性分层哈希切分 `stratified_hash_v1(dev_ratio=0.5, seed=0)`（`dev=10`、`held_out=12`）。`PolicyReflector` **只能看到 `dev` 折（及可选的外部人类反馈）**，绝不接触 `held_out`；所有候选策略均在 `held_out` 折与内置 10 条 PR 回归集上按 Pareto 门禁裁决，持平或未改善的指标原样报告。
+测试说明：在同一库外 96 条数据集（`dataset_sha256=4f9deebbd62a4ec9`）上采用确定性分层哈希切分 `stratified_hash_v1(dev_ratio=0.5)`（`dev=48`、`held_out=48`），并同时在 `seed=0` 与 `seed=42` 上复核跨折稳健性。`PolicyReflector` **只能看到 `dev` 折（及可选的外部人类反馈）**，绝不接触 `held_out`；所有候选策略均在 `held_out=48` 与内置 10 条 PR 回归集上按严格 Pareto 门禁裁决，持平、未改善或被拒绝的指标原样报告。
 
-| 实验场景 | Dev 归因与候选策略 | Held-Out Before -> After（关键指标） | 持平 / 未改善指标 | 门禁裁决 |
+| 实验场景 | Dev 归因与候选策略 | Held-Out Before -> After（关键指标，`n=48`） | 门禁拦截与持平指标 | 门禁裁决 |
 | --- | --- | --- | --- | --- |
-| 1. `stage1_legacy`（纯分折，零额外反馈） | 检出 9 次过期文档入侵 + 3 次 Top-1 未命中；生成 `cand-retrieval-stale-guard`（启用 `hybrid_rerank`、`stale_policy=filter`、指纹加权） | `recall@1`: `0.7500 -> 1.0000`（`+0.2500`）<br/>`mrr`: `0.8750 -> 1.0000`（`+0.1250`）<br/>`stale@5`: `0.1833 -> 0.0000`（`-0.1833`） | `false_blocking_rate`: `0.1111 -> 0.1111`（截断误报案卷落在 `held_out`，`dev` 未见）<br/>`eff_tok`: `194.5 -> 194.5`<br/>`p95_ms`: `1103.83 -> 1104.94` | **`PROMOTED`** |
-| 2. `stage2_current`（纯分折，零泄漏校验） | `dev` 折 `0` 失败（唯一截断误报案卷在 `held_out`），Reflector 输出空提案 | 基线保留，未发生任何策略改动 | 全部持平 | **`REJECTED`**（证明无留出集泄漏） |
-| 3. `stage2_current` + 1 条无关仓库人类 `false_positive` 反馈 | 归因 `truncated_hunk_static_removal_fp`；生成通用规则 `suppress_truncated_hunk_removal_fp=True`（仅抑制末尾截断且无后续替换行的静态删除误报，完整 hunk 删权限与显式绕过仍 P1 阻断） | `false_blocking_rate`: `0.1111 -> 0.0000`（`-0.1111`）<br/>`blocking_precision`: `0.7500 -> 1.0000`（`+0.2500`）<br/>内置 10 条 PR 回归集：`1.0000 -> 1.0000` | `recall@1/mrr`: `1.0000 -> 1.0000`<br/>`stale@5`: `0.0000 -> 0.0000`<br/>`eff_tok`: `194.5 -> 194.5`<br/>`p95_ms`: `1056.68 -> 1056.55` | **`PROMOTED`** |
+| 1. `stage1_legacy`（`seed=0`，纯分折） | 检出 35 次过期文档入侵 + 31 次 Top-1 未命中 + 2 次截断 hunk 误报；生成 3 个候选 | 胜出 `cand-review-truncated-hunk-guard`：<br/>`blocking_precision`: `0.6500 -> 0.8667`（`+0.2167`）<br/>`false_blocking_rate`: `0.2000 -> 0.0571`（`-0.1429`） | `cand-retrieval-stale-guard` 与 `cand-combined-pareto` 虽提升 `recall@1`（`+0.1459`）与 `stale@5`（`-0.2000`），但因 `root_cause_top1_rate` 出现 1 例退化（`0.6875 -> 0.6667`）被严格 Pareto 门禁拦截 | **`PROMOTED`**（`cand-review-truncated-hunk-guard`） |
+| 2. `stage2_current`（`seed=0`，纯分折） | 检出 23 次 Top-1 未命中 + 2 次截断 hunk 误报；生成 3 个候选 | 胜出 `cand-review-truncated-hunk-guard`：<br/>`blocking_precision`: `0.6500 -> 0.8667`（`+0.2167`）<br/>`false_blocking_rate`: `0.2000 -> 0.0571`（`-0.1429`）<br/>内置 10 条 PR 回归集：`1.0000 -> 1.0000` | 仅调指纹权重的 `cand-retrieval-stale-guard` 在留出折无严格增益被 **`REJECTED`（防抖动）**；`root_cause_top1_rate` 持平 `0.6667`；残余 2 条误报来自真实 `.github/workflows/*.yml` 缺单测规则 | **`PROMOTED`**（最小变更 1 参数） |
+| 3. `stage2_current` + 1 条无关仓库人类 `false_positive` 反馈（`seed=0`） | 归因 `truncated_hunk_static_removal_fp`（`n=3`）；收敛至最小变更候选 `cand-review-truncated-hunk-guard` | `blocking_precision`: `0.6500 -> 0.8667`（`+0.2167`）<br/>`false_blocking_rate`: `0.2000 -> 0.0571`（`-0.1429`）<br/>内置 10 条 PR 回归集：`1.0000 -> 1.0000` | `recall@1`: `0.7292 -> 0.7292`<br/>`mrr`: `0.7663 -> 0.7663`<br/>`eff_tok`: `194.5 -> 194.5`<br/>`p95_ms`: `1064.91 -> 1062.74` | **`PROMOTED`** |
+| 4. `stage1_legacy`（`seed=42`，跨种子复核） | 检出 36 次过期文档入侵 + 26 次 Top-1 未命中 + 3 次截断 hunk 误报；两项单轴候选因被 Pareto 支配自动 `REJECTED` | 胜出 `cand-combined-pareto`：<br/>`blocking_precision`: `0.7222 -> 0.9286`（`+0.2064`）<br/>`false_blocking_rate`: `0.1429 -> 0.0286`（`-0.1143`）<br/>`recall@1`: `0.4792 -> 0.6250`（`+0.1458`）<br/>`recall@5`: `0.7292 -> 0.8125`（`+0.0833`）<br/>`mrr`: `0.5684 -> 0.7021`（`+0.1337`）<br/>`stale@5`: `0.1917 -> 0.0000`（`-0.1917`）<br/>`root_cause_top1`: `0.5833 -> 0.6250`（`+0.0417`） | 内置 10 条 PR 回归集：`1.0000 -> 1.0000`<br/>`eff_tok`: `207.0 -> 207.0`<br/>`p95_ms`: `762.06 -> 765.38` | **`PROMOTED`**（`cand-combined-pareto`） |
+| 5. 已晋级策略继续演化（`seed=0`，零抖动校验） | 仅产出检索指纹权重微调候选 `cand-retrieval-stale-guard` | 基线保留，未发生任何策略改动 | 全部指标持平，留出折无严格改善 | **`REJECTED`**（防无效策略抖动） |
 
 局限声明：
-- 上述离线结果基于 128 维确定性向量与 `NoopLLM` 测得，反映的是清洗器、召回重排、静态/收据门禁与隔离沙盒逻辑，不代表在线 LLM 生成质量或稠密向量绝对召回率。
-- 22 条案卷分折后单折样本量较小（10/12 条），稀有单案卷模式仅会落入其中一折；真实生产环境应持续从人工反馈积累更大规模留出回归集。
+- 上述 Stage 2 离线主表与 Stage 3 策略进化均基于 128 维确定性哈希向量与 `NoopLLM` 测得；本轮未接入外部在线 LLM API 或本地生成式推理服务，不含在线 LLM 生成质量评测，稠密向量召回质量以单列的 `Qwen/Qwen3-Embedding-0.6B` 对照表为准。
 - 沙盒复现聚焦代码级不变量与单元测试，不等同于上游完整多卡 GPU/CUDA CI 集群。
+- 残余静态误报（如修改 `.github/workflows/*.yml` 且未附单测文件）在无确定性行为收据时仍由人工复核裁决，不在离线基准中通过针对性规则硬编码豁免。
 
 一键复现：
 
